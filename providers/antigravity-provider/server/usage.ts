@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
-  execCommand,
+  spawnProcess,
+  terminateProcess,
   type UsageSourceRegistration,
 } from "@getpaseo/plugin/server";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -12,6 +13,7 @@ import {
   hashAccountKey,
   toneFromUsedPct,
   unavailable,
+  windowFromUsedPct,
   type UsageAccount,
   type UsageDetail,
   type UsageReport,
@@ -23,6 +25,11 @@ import {
   providerError,
   logDiagnostic,
 } from "./internal/diagnostics.js";
+import { stopProcessGroup } from "./internal/process-group.js";
+import type {
+  UsageSettingsSnapshot,
+  UsageSettingsStore,
+} from "./internal/settings-store.js";
 
 const usageInputSchema = z
   .object({
@@ -34,11 +41,183 @@ const quotaWindowSchema = z.object({
   id: z.string().min(1),
   label: z.string(),
   shortLabel: z.string(),
-  usedPct: z.number().min(0).max(100),
-  remainingPct: z.number().min(0).max(100),
+  summary: z.boolean().optional(),
+  usedPct: z.number().min(0).max(100).nullable(),
+  remainingPct: z.number().min(0).max(100).nullable(),
   resetsAt: z.string().nullable(),
   note: z.string().nullable(),
 });
+
+const usageCliResponseSchema = z.object({
+  status: z.string(),
+  error: z.string().optional(),
+  response: z.string().optional(),
+  command: z
+    .object({
+      name: z.literal("usage"),
+      data: z.object({
+        groups: z.array(
+          z.object({
+            name: z.string(),
+            buckets: z.array(
+              z.object({
+                id: z.string().min(1),
+                name: z.string(),
+                window: z.string(),
+                remaining_fraction: z.number().min(0).max(1).nullish(),
+                reset_time: z.string().nullish(),
+                disabled: z.boolean().optional(),
+              }),
+            ),
+          }),
+        ),
+      }),
+    })
+    .optional(),
+});
+
+const usageFailureResponseSchema = z.object({
+  status: z.literal("ERROR"),
+  error: z.string().nullish(),
+  response: z.string().nullish(),
+});
+
+function usageJson(stdout: unknown): unknown {
+  if (typeof stdout !== "string") return undefined;
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+type UsageFailureClassification =
+  | { kind: "error"; message: string }
+  | { kind: "unavailable"; report: UsageReport };
+
+function classifyUsageFailure(
+  value: unknown,
+): UsageFailureClassification | undefined {
+  const parsed = usageFailureResponseSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const detail = `${parsed.data.error ?? ""}\n${parsed.data.response ?? ""}`;
+  if (
+    /\bnot (?:currently )?available in your location\b|\bnot eligible\b|\blocation is not supported\b/i.test(
+      detail,
+    )
+  ) {
+    return {
+      kind: "error",
+      message:
+        "Headless agy /usage was rejected by its account/location eligibility check. Interactive /usage may behave differently; this does not by itself mean you are signed out.",
+    };
+  }
+  if (/\bGEMINI_API_KEY\b|\bapi[ _-]?key\b/i.test(detail)) {
+    return {
+      kind: "unavailable",
+      report: unavailable({
+        kind: "no_quota",
+        detail:
+          "Antigravity reports quota only for Google sign-in. API key billing has no subscription quota.",
+      }),
+    };
+  }
+  if (
+    /\bauthentication required\b|\bnot (?:logged|signed) in\b|\bplease (?:log|sign) in\b|\blogin required\b/i.test(
+      detail,
+    )
+  ) {
+    return {
+      kind: "error",
+      message:
+        "Antigravity usage requires sign-in. Run agy in a terminal on this host and complete sign-in.",
+    };
+  }
+  return undefined;
+}
+
+function directoryArgs(args: readonly string[]): string[] {
+  return args.flatMap((arg, index) =>
+    /^(--app[-_]data[-_]dir|--gemini[-_]dir|--cli_dir_name)(=|$)/.test(arg)
+      ? [arg, ...(arg.includes("=") ? [] : [args[index + 1] ?? ""])]
+      : [],
+  );
+}
+
+function resetTime(value: string | null | undefined): string | null {
+  const timestamp = value == null ? NaN : Date.parse(value);
+  return Number.isFinite(timestamp) && timestamp > 0 ? value! : null;
+}
+
+function formatWindowLabel(name: string, window: string): string {
+  if (window.trim().toLowerCase() === "5h") return "5h";
+  return name.trim().replace(/(?:\s+Limit)?\s+Remaining$/i, "");
+}
+
+function shortWindow(window: string): string {
+  const trimmed = window.trim();
+  const normalized = trimmed.toLowerCase();
+  if (normalized === "weekly") return "wk";
+  if (normalized === "monthly") return "mo";
+  return trimmed;
+}
+
+function formatGroupLabel(name: string): string {
+  return name
+    .trim()
+    .replace(/(?:^|\s+)models$/i, "")
+    .trim();
+}
+
+function formatShortLabel(groupLabel: string, window: string): string {
+  const period = shortWindow(window);
+  return groupLabel ? `${groupLabel} ${period}` : period;
+}
+
+function isAllowedSnapshot(snapshot: UsageSettingsSnapshot): boolean {
+  return snapshot.status === "ready" && snapshot.values.enabled;
+}
+
+function blockedReport(snapshot: UsageSettingsSnapshot | null): UsageReport {
+  if (snapshot === null) {
+    return unavailable({
+      kind: "no_quota",
+      detail: "Antigravity plan-quota usage source was stopped.",
+    });
+  }
+  if (snapshot.status === "ready") {
+    return unavailable({
+      kind: "no_quota",
+      detail:
+        "Plan-quota usage queries are disabled in Antigravity plugin settings.",
+    });
+  }
+  return {
+    status: "error",
+    error:
+      "Antigravity plan-quota settings could not be verified. Open Antigravity plugin settings to reload or reset defaults.",
+  };
+}
+
+export interface UsageOptions {
+  settingsStore?: UsageSettingsStore;
+  timeoutMs?: number;
+  killGraceMs?: number;
+}
+
+type CancelReason = "disabled" | "disposed";
+
+interface ActiveRun {
+  cancel(reason: CancelReason): void;
+}
+
+type RunCommandResult =
+  | { cancelled: CancelReason }
+  | { cancelled: null; stdout: string; exitCode: number | null };
+
+const DEFAULT_USAGE_TIMEOUT_MS = 18_000;
+const DEFAULT_USAGE_KILL_GRACE_MS = 500;
+const DEFAULT_USAGE_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const cachedUsageSchema = z.object({
   email: z.string().optional(),
   tierName: z.string().optional(),
@@ -297,12 +476,63 @@ export function parsePtyUsageOutput(
 
 export class AntigravityUsage {
   private readonly launches = new Map<string, ProviderLaunch>();
+  private readonly activeRuns = new Set<ActiveRun>();
+  private readonly settingsStore?: UsageSettingsStore;
+  private readonly unsubscribeSettings?: () => void;
+  private readonly timeoutMs: number;
+  private readonly killGraceMs: number;
+  private generation = 1;
+  private lastAllowed: boolean;
   private closed = false;
   private readonly memoryCache = new Map<string, CachedUsageSnapshot>();
   private readonly inflightProbes = new Map<
     string,
-    Promise<CachedUsageSnapshot>
+    Promise<CachedUsageSnapshot | { unavailable: UsageReport }>
   >();
+
+  constructor(options?: UsageOptions) {
+    this.settingsStore = options?.settingsStore;
+    this.timeoutMs = options?.timeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
+    this.killGraceMs = options?.killGraceMs ?? DEFAULT_USAGE_KILL_GRACE_MS;
+    this.lastAllowed = this.settingsStore
+      ? isAllowedSnapshot(this.settingsStore.get())
+      : true;
+
+    if (this.settingsStore) {
+      this.unsubscribeSettings = this.settingsStore.onChange((snapshot) => {
+        if (this.closed) return;
+        const allowed = isAllowedSnapshot(snapshot);
+        if (allowed === this.lastAllowed) return;
+        this.lastAllowed = allowed;
+        this.generation++;
+        if (!allowed) {
+          this.cancelActiveRuns("disabled");
+        }
+      });
+    }
+  }
+
+  private cancelActiveRuns(reason: CancelReason): void {
+    for (const run of Array.from(this.activeRuns)) {
+      try {
+        run.cancel(reason);
+      } catch {
+        // Isolate cancellation failures across concurrent runs.
+      }
+    }
+  }
+
+  private async ensureSettingsLoaded(): Promise<void> {
+    if (this.closed || !this.settingsStore) return;
+    await this.settingsStore.ready();
+  }
+
+  private currentSnapshotSync(): UsageSettingsSnapshot | null {
+    if (this.closed) return null;
+    if (!this.settingsStore)
+      return { status: "ready", values: { enabled: true } };
+    return this.settingsStore.get();
+  }
 
   remember(launch: ProviderLaunch): { home: string } {
     const home = resolveHome(launch.env);
@@ -330,10 +560,213 @@ export class AntigravityUsage {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
+    this.generation++;
+    try {
+      this.unsubscribeSettings?.();
+    } catch {
+      // Ignore cleanup failures during teardown.
+    }
+    this.cancelActiveRuns("disposed");
     await Promise.allSettled(this.inflightProbes.values());
     this.launches.clear();
     this.memoryCache.clear();
+  }
+
+  private runUsageCommand(
+    command: string,
+    args: string[],
+    env: ProviderLaunch["env"],
+    cwd?: string,
+  ): Promise<RunCommandResult> {
+    return new Promise<RunCommandResult>((resolve, reject) => {
+      const useProcessGroup = process.platform !== "win32";
+      let child: ReturnType<typeof spawnProcess>;
+      try {
+        child = spawnProcess(command, args, {
+          cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: useProcessGroup,
+        });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      let settled = false;
+      let termination: "none" | "timeout" | "maxBuffer" | CancelReason = "none";
+      let killing = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+
+      const activeRun: ActiveRun = {
+        cancel: (reason) => {
+          if (settled || termination !== "none") return;
+          termination = reason;
+          void terminateAndSettle(() => finishResolve({ cancelled: reason }));
+        },
+      };
+      this.activeRuns.add(activeRun);
+
+      const cleanupTimersAndTracking = () => {
+        clearTimeout(timer);
+        this.activeRuns.delete(activeRun);
+      };
+
+      const finishResolve = (result: RunCommandResult) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimersAndTracking();
+        resolve(result);
+      };
+
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimersAndTracking();
+        reject(error);
+      };
+
+      const terminateChildTree = async () => {
+        if (killing) return;
+        killing = true;
+        try {
+          if (useProcessGroup) {
+            await stopProcessGroup(child.pid, this.killGraceMs);
+          } else {
+            await terminateProcess(child, "SIGKILL");
+          }
+        } catch {
+          // Best-effort cleanup; final rejection uses our explicit reason.
+        } finally {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }
+      };
+
+      const terminateAndSettle = async (onSettled: () => void) => {
+        clearTimeout(timer);
+        await terminateChildTree();
+        onSettled();
+      };
+
+      const timer = setTimeout(() => {
+        if (settled || termination !== "none") return;
+        termination = "timeout";
+        void terminateAndSettle(() =>
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage exceeded the 18-second timeout or was interrupted.",
+              "QUOTA_TIMEOUT",
+            ),
+          ),
+        );
+      }, this.timeoutMs);
+      timer.unref?.();
+
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        if (settled || termination !== "none") return;
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        stdoutBytes += buf.byteLength;
+        if (stdoutBytes > DEFAULT_USAGE_MAX_BUFFER_BYTES) {
+          termination = "maxBuffer";
+          void terminateAndSettle(() =>
+            finishReject(
+              new AntigravityError(
+                "Antigravity usage output exceeded the size limit.",
+                "QUOTA_OUTPUT_LIMIT",
+              ),
+            ),
+          );
+          return;
+        }
+        stdoutChunks.push(buf);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (settled || termination !== "none") return;
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        stderrBytes += buf.byteLength;
+        if (stderrBytes > DEFAULT_USAGE_MAX_BUFFER_BYTES) {
+          termination = "maxBuffer";
+          void terminateAndSettle(() =>
+            finishReject(
+              new AntigravityError(
+                "Antigravity usage output exceeded the size limit.",
+                "QUOTA_OUTPUT_LIMIT",
+              ),
+            ),
+          );
+        }
+      });
+
+      child.on("error", (error) => {
+        if (settled) return;
+        if (termination === "disabled" || termination === "disposed") {
+          finishResolve({ cancelled: termination });
+          return;
+        }
+        if (termination === "timeout") {
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage exceeded the 18-second timeout or was interrupted.",
+              "QUOTA_TIMEOUT",
+            ),
+          );
+          return;
+        }
+        if (termination === "maxBuffer") {
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage output exceeded the size limit.",
+              "QUOTA_OUTPUT_LIMIT",
+            ),
+          );
+          return;
+        }
+        finishReject(error instanceof Error ? error : new Error(String(error)));
+      });
+
+      child.on("close", (code, signal) => {
+        if (settled) return;
+        if (termination === "disabled" || termination === "disposed") {
+          finishResolve({ cancelled: termination });
+          return;
+        }
+        if (termination === "timeout") {
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage exceeded the 18-second timeout or was interrupted.",
+              "QUOTA_TIMEOUT",
+            ),
+          );
+          return;
+        }
+        if (termination === "maxBuffer") {
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage output exceeded the size limit.",
+              "QUOTA_OUTPUT_LIMIT",
+            ),
+          );
+          return;
+        }
+        if (signal !== null) {
+          finishReject(
+            new AntigravityError(
+              "Antigravity usage command was interrupted by a signal.",
+              "QUOTA_SIGNALLED",
+            ),
+          );
+          return;
+        }
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        finishResolve({ cancelled: null, stdout, exitCode: code });
+      });
+    });
   }
 
   private async loadDiskCache(
@@ -443,12 +876,16 @@ export class AntigravityUsage {
     }
   }
 
-  private async probeLiveUsage(home: string): Promise<CachedUsageSnapshot> {
+  private async probeLiveUsage(
+    home: string,
+  ): Promise<CachedUsageSnapshot | { unavailable: UsageReport }> {
     if (this.closed) throw new Error("Antigravity usage source is closed");
     const inflight = this.inflightProbes.get(home);
     if (inflight) return inflight;
 
-    const promise = (async (): Promise<CachedUsageSnapshot> => {
+    const promise = (async (): Promise<
+      CachedUsageSnapshot | { unavailable: UsageReport }
+    > => {
       const prior = await this.loadDiskCache(home);
       const now = Date.now();
       if (
@@ -461,18 +898,148 @@ export class AntigravityUsage {
 
       if (this.closed) throw new Error("Antigravity usage source is closed");
       const launch = this.resolveLaunchForHome(home);
+      if (directoryArgs(launch.args).length > 0) {
+        throw new AntigravityError(
+          "Usage queries with custom ACP data directories are not supported; no default account was queried.",
+          "QUOTA_UNSUPPORTED_DIR",
+        );
+      }
+
+      const acpIndex = launch.args.indexOf("acp");
+      const prefixArgs =
+        acpIndex >= 0 ? launch.args.slice(0, acpIndex) : launch.args;
+
+      // Prefer official non-interactive JSON usage reporting before falling back to PTY scraping.
+      let jsonWindows: QuotaWindowSnapshot[] | null = null;
+      let observedAtMs = Date.now();
+      try {
+        const jsonRun = await this.runUsageCommand(
+          launch.command,
+          [...prefixArgs, "-p", "/usage", "--output-format", "json"],
+          launch.env,
+          home,
+        );
+        if (jsonRun.cancelled !== null) {
+          return {
+            unavailable: blockedReport(
+              jsonRun.cancelled === "disposed"
+                ? null
+                : this.currentSnapshotSync(),
+            ),
+          };
+        }
+        const payload = usageJson(jsonRun.stdout);
+        const failure = classifyUsageFailure(payload);
+        if (failure) {
+          if (failure.kind === "unavailable") {
+            return { unavailable: failure.report };
+          }
+          throw new AntigravityError(failure.message, "QUOTA_CLI_REJECTED");
+        }
+        if (jsonRun.exitCode === 0 && payload !== undefined) {
+          const data = usageCliResponseSchema.safeParse(payload);
+          if (
+            data.success &&
+            data.data.status === "SUCCESS" &&
+            data.data.command
+          ) {
+            observedAtMs = Date.now();
+            const groups = data.data.command.data.groups;
+            const includeGroup = groups.length > 1;
+            jsonWindows = groups.flatMap((group) => {
+              const groupLabel = formatGroupLabel(group.name);
+              return group.buckets.flatMap((bucket) => {
+                if (!bucket.disabled && bucket.remaining_fraction == null) {
+                  return [];
+                }
+                const remainingPct = bucket.disabled
+                  ? null
+                  : Number((bucket.remaining_fraction! * 100).toFixed(2));
+                const usedPct = bucket.disabled
+                  ? null
+                  : Number(Math.max(0, 100 - remainingPct!).toFixed(2));
+                return [
+                  {
+                    id: bucket.id,
+                    label: [
+                      groupLabel,
+                      formatWindowLabel(bucket.name, bucket.window),
+                      bucket.disabled ? "Disabled" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                    shortLabel: formatShortLabel(
+                      includeGroup ? groupLabel : "",
+                      bucket.window,
+                    ),
+                    summary:
+                      !bucket.disabled &&
+                      bucket.window.trim().toLowerCase() === "weekly",
+                    usedPct,
+                    remainingPct,
+                    resetsAt: bucket.disabled
+                      ? null
+                      : resetTime(bucket.reset_time),
+                    note: bucket.disabled ? "Disabled" : null,
+                  },
+                ];
+              });
+            });
+            if (jsonWindows.length === 0) {
+              return {
+                unavailable: unavailable({
+                  kind: "no_quota",
+                  detail: "No usage quota reported by agy",
+                }),
+              };
+            }
+          } else if (data.success && data.data.status !== "SUCCESS") {
+            throw new AntigravityError(
+              "Antigravity usage query was not successful.",
+              "QUOTA_CLI_UNSUCCESSFUL",
+            );
+          }
+        }
+      } catch (error) {
+        if (error instanceof AntigravityError) throw error;
+        // Fall through to legacy PTY probe if JSON CLI invocation failed before parsing.
+      }
+
+      if (jsonWindows) {
+        logDiagnostic("quota.refreshed", {
+          mode: "json",
+          windows: jsonWindows.length,
+        });
+        const snapshot: CachedUsageSnapshot = cachedUsageSchema.parse({
+          email: prior?.email,
+          tierName: prior?.tierName,
+          tierId: prior?.tierId,
+          observedAtMs,
+          windows: jsonWindows,
+        });
+        if (this.closed) return snapshot;
+        this.memoryCache.set(home, snapshot);
+        await this.saveDiskCache(home, snapshot);
+        return snapshot;
+      }
+
       let stdout: string;
       try {
-        const result = await execCommand(
+        const result = await this.runUsageCommand(
           "python3",
           ["-c", PTY_USAGE_PYTHON_SCRIPT, launch.command, ...launch.args],
-          {
-            cwd: home,
-            env: launch.env,
-            timeout: 18_000,
-            maxBuffer: 4 * 512 * 1024,
-          },
+          launch.env,
+          home,
         );
+        if (result.cancelled !== null) {
+          return {
+            unavailable: blockedReport(
+              result.cancelled === "disposed"
+                ? null
+                : this.currentSnapshotSync(),
+            ),
+          };
+        }
         stdout = result.stdout;
       } catch (cause) {
         const detail = cause instanceof Error ? cause.message : String(cause);
@@ -490,7 +1057,7 @@ export class AntigravityUsage {
           failure: z.string().nullable(),
         })
         .parse(JSON.parse(stdout));
-      const observedAtMs = Date.now();
+      observedAtMs = Date.now();
       const parsed = parsePtyUsageOutput(probe.output, observedAtMs);
       if (parsed.windows.length === 0) {
         let message =
@@ -513,7 +1080,10 @@ export class AntigravityUsage {
         );
         throw error;
       }
-      logDiagnostic("quota.refreshed", { windows: parsed.windows.length });
+      logDiagnostic("quota.refreshed", {
+        mode: "pty",
+        windows: parsed.windows.length,
+      });
       const tierResult =
         parsed.tierName || prior?.tierName
           ? {
@@ -553,6 +1123,11 @@ export class AntigravityUsage {
       icon: "icon.svg",
       input: usageInputSchema,
       discover: async (scope): Promise<UsageAccount[]> => {
+        await this.ensureSettingsLoaded();
+        const settingsSnapshot = this.currentSnapshotSync();
+        if (!settingsSnapshot || !isAllowedSnapshot(settingsSnapshot)) {
+          return [];
+        }
         const homes = new Set<string>();
         if (scope.kind === "global") {
           for (const h of this.launches.keys()) homes.add(h);
@@ -560,6 +1135,19 @@ export class AntigravityUsage {
           if (hasAntigravityState(defaultHome)) homes.add(defaultHome);
         } else {
           if (scope.provider !== "antigravity") return [];
+          const launchCandidate =
+            "launch" in scope &&
+            scope.launch &&
+            typeof scope.launch === "object"
+              ? (scope.launch as ProviderLaunch)
+              : undefined;
+          if (launchCandidate) {
+            const remembered = this.remember({
+              ...launchCandidate,
+              env: { ...launchCandidate.env, ...scope.env },
+            });
+            homes.add(remembered.home);
+          }
           const sessionHome = resolveHome(scope.env);
           if (
             this.launches.has(sessionHome) ||
@@ -572,8 +1160,9 @@ export class AntigravityUsage {
         const accounts: UsageAccount[] = [];
         for (const home of homes) {
           let cached = await this.loadDiskCache(home);
-          if (!cached?.email) {
-            cached = await this.probeLiveUsage(home).catch(() => cached);
+          if (!cached?.email && cached?.windows.length === 0) {
+            const live = await this.probeLiveUsage(home).catch(() => cached);
+            if (live && "windows" in live) cached = live;
           }
           const label = cached?.email || "Antigravity";
           const key = hashAccountKey(`antigravity:${cached?.email ?? home}`);
@@ -586,9 +1175,34 @@ export class AntigravityUsage {
         return accounts;
       },
       fetch: async (rawInput): Promise<UsageReport> => {
+        await this.ensureSettingsLoaded();
+        const startSnapshot = this.currentSnapshotSync();
+        if (!startSnapshot || !isAllowedSnapshot(startSnapshot)) {
+          return blockedReport(startSnapshot);
+        }
+        const startGeneration = this.generation;
         const { home } = usageInputSchema.parse(rawInput);
         try {
-          const snapshot = await this.probeLiveUsage(home);
+          const result = await this.probeLiveUsage(home);
+          const endSnapshot = this.currentSnapshotSync();
+          if (
+            this.closed ||
+            this.generation !== startGeneration ||
+            !endSnapshot ||
+            !isAllowedSnapshot(endSnapshot)
+          ) {
+            return blockedReport(
+              this.closed
+                ? null
+                : !endSnapshot || !isAllowedSnapshot(endSnapshot)
+                  ? endSnapshot
+                  : { status: "ready", values: { enabled: false } },
+            );
+          }
+          if ("unavailable" in result) {
+            return result.unavailable;
+          }
+          const snapshot = result;
           if (snapshot.windows.length === 0) {
             return unavailable({
               kind: "no_quota",
@@ -597,16 +1211,17 @@ export class AntigravityUsage {
             });
           }
 
-          const windows: UsageWindow[] = snapshot.windows.map((w) => ({
-            id: w.id,
-            label: w.label,
-            shortLabel: w.shortLabel,
-            usedPct: w.usedPct,
-            remainingPct: w.remainingPct,
-            resetsAt: w.resetsAt,
-            summary: true,
-            tone: toneFromUsedPct(w.usedPct),
-          }));
+          const windows: UsageWindow[] = snapshot.windows.map((w) =>
+            windowFromUsedPct({
+              id: w.id,
+              label: w.label,
+              shortLabel: w.shortLabel,
+              summary: w.summary ?? true,
+              utilizationPct: w.usedPct,
+              resetsAt: w.resetsAt,
+              tone: w.usedPct === null ? "default" : toneFromUsedPct(w.usedPct),
+            }),
+          );
 
           const details: UsageDetail[] = [
             {

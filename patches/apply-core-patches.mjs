@@ -90,23 +90,61 @@ if (pluginProviderSrc.includes(summaryReplacement)) {
   pluginProviderSrc = pluginProviderSrc.replace(summaryTarget, summaryReplacement);
   console.log("  + Patched PluginAgentClient session prompt previews");
 }
-const eventTarget = "        onEvent: (listener) => connection.onEvent((event) => listener(ProviderEventSchema.parse(event))),";
-const eventReplacement = [
-  "        onEvent: (listener) => connection.onEvent((event) => {",
-  "            const parsed = ProviderEventSchema.parse(event);",
-  "            if (parsed.type === \"sessions\") {",
-  "                const previews = z.object({ sessions: z.array(z.object({",
-  "                    firstPromptPreview: z.string().optional(),",
-  "                    lastPromptPreview: z.string().optional(),",
-  "                }).strip()) }).parse(event);",
-  "                parsed.sessions = parsed.sessions.map((session, index) => ({ ...session, ...previews.sessions[index] }));",
-  "            }",
-  "            listener(parsed);",
-  "        }),",
-].join("\n");
-if (!pluginProviderSrc.includes(eventReplacement)) {
-  if (!pluginProviderSrc.includes(eventTarget)) fail("Could not find normalizeConnection event validation in " + pluginProviderPath + "; update the prompt-preview patch before deploying.");
-  pluginProviderSrc = pluginProviderSrc.replace(eventTarget, eventReplacement);
+const eventPatches = [
+  {
+    target:
+      "        onEvent: (listener) => connection.onEvent((event) => listener(ProviderEventSchema.parse(event))),",
+    replacement: [
+      "        onEvent: (listener) => connection.onEvent((event) => {",
+      "            const parsed = ProviderEventSchema.parse(event);",
+      "            if (parsed.type === \"sessions\") {",
+      "                const previews = z.object({ sessions: z.array(z.object({",
+      "                    firstPromptPreview: z.string().optional(),",
+      "                    lastPromptPreview: z.string().optional(),",
+      "                }).strip()) }).parse(event);",
+      "                parsed.sessions = parsed.sessions.map((session, index) => ({ ...session, ...previews.sessions[index] }));",
+      "            }",
+      "            listener(parsed);",
+      "        }),",
+    ].join("\n"),
+  },
+  {
+    target: [
+      "        onEvent: (listener) => connection.onEvent((event) => {",
+      "            // An event kind this daemon does not know is dropped; the connection stays open.",
+      "            const parsed = parseProviderEvent(event);",
+      "            if (parsed)",
+      "                listener(parsed);",
+      "        }),",
+    ].join("\n"),
+    replacement: [
+      "        onEvent: (listener) => connection.onEvent((event) => {",
+      "            // An event kind this daemon does not know is dropped; the connection stays open.",
+      "            const parsed = parseProviderEvent(event);",
+      "            if (!parsed)",
+      "                return;",
+      "            if (parsed.type === \"sessions\") {",
+      "                const previews = z.object({ sessions: z.array(z.object({",
+      "                    firstPromptPreview: z.string().optional(),",
+      "                    lastPromptPreview: z.string().optional(),",
+      "                }).strip()) }).parse(event);",
+      "                parsed.sessions = parsed.sessions.map((session, index) => ({ ...session, ...previews.sessions[index] }));",
+      "            }",
+      "            listener(parsed);",
+      "        }),",
+    ].join("\n"),
+  },
+];
+if (!eventPatches.some((patch) => pluginProviderSrc.includes(patch.replacement))) {
+  const matched = eventPatches.find((patch) => pluginProviderSrc.includes(patch.target));
+  if (!matched) {
+    fail(
+      "Could not find normalizeConnection event validation in " +
+        pluginProviderPath +
+        "; update the prompt-preview patch before deploying.",
+    );
+  }
+  pluginProviderSrc = pluginProviderSrc.replace(matched.target, matched.replacement);
 }
 fs.writeFileSync(pluginProviderPath, pluginProviderSrc, "utf8");
 

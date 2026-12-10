@@ -5,6 +5,7 @@ import readline from "node:readline";
 import { z } from "zod";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { parseCall, TOOL_CALL } from "./mcp-tools.js";
 import {
   readCompactionSteps,
   resolveTranscriptDir,
@@ -236,8 +237,15 @@ export async function readTranscriptTimeline(
         });
       }
       for (const [index, call] of (record.tool_calls ?? []).entries()) {
-        const name = call.name || "tool";
-        const args = boundValue(call.args ?? {});
+        let name = call.name || "tool";
+        let args = boundValue(call.args ?? {});
+        if (name === "mcp_paseo_" + TOOL_CALL) {
+          const parsedCall = parseCall(args);
+          if (!("error" in parsedCall)) {
+            name = "mcp_paseo_" + parsedCall.name;
+            args = boundValue(parsedCall.arguments as JsonValue);
+          }
+        }
         const id = "history:" + stepIndex + ":tool:" + index;
         const state: AcpToolCallState = {
           toolCallId: id,

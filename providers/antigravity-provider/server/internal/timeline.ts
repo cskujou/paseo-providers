@@ -32,6 +32,56 @@ function asString(val: unknown): string | undefined {
   return typeof val === "string" && val.length > 0 ? val : undefined;
 }
 
+function asNumber(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function asPositiveInt(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isInteger(val) && val > 0
+    ? val
+    : undefined;
+}
+
+function readMcpIdentity(
+  name: string,
+  serverNames: readonly string[],
+): { server: string; tool: string } | undefined {
+  const matches = [...new Set(serverNames)].flatMap((server) => {
+    const prefix = [`mcp__${server}__`, `mcp_${server}_`, `${server}.`].find(
+      (candidate) =>
+        name.startsWith(candidate) && name.length > candidate.length,
+    );
+    return prefix ? [{ server, tool: name.slice(prefix.length) }] : [];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function stripToolSummary(rawInput: JsonValue): JsonValue {
+  if (
+    typeof rawInput === "object" &&
+    rawInput !== null &&
+    !Array.isArray(rawInput)
+  ) {
+    const { toolSummary: _summary, ...args } = rawInput as Record<
+      string,
+      JsonValue
+    >;
+    return args;
+  }
+  return rawInput;
+}
+
+export function resolveDisplayToolName(
+  state: AcpToolCallState,
+  mcpServerNames: readonly string[] = [],
+): string {
+  const rawName = state.name ?? state.title ?? "Antigravity tool";
+  const mcp = state.name
+    ? readMcpIdentity(state.name, [...mcpServerNames, "paseo"])
+    : undefined;
+  return mcp ? `${mcp.server}.${mcp.tool}` : rawName;
+}
+
 export function mergeAcpToolCall(
   update: Record<string, unknown>,
   previous?: AcpToolCallState,
@@ -148,9 +198,10 @@ export function extractModifiedFilePaths(state: AcpToolCallState): string[] {
 
 export function acpToolToTimelineItem(
   state: AcpToolCallState,
+  mcpServerNames: readonly string[] = [],
 ): Extract<ProviderTimelineItem, { type: "tool_call" }> {
-  const detail = buildToolDetail(state);
-  const name = state.name ?? state.title ?? "Antigravity tool";
+  const detail = buildToolDetail(state, mcpServerNames);
+  const name = resolveDisplayToolName(state, mcpServerNames);
   const status =
     state.status === "pending" || state.status === "in_progress"
       ? "running"
@@ -180,7 +231,18 @@ export function acpToolToTimelineItem(
 
 export function buildToolDetail(
   state: AcpToolCallState,
+  mcpServerNames: readonly string[] = [],
 ): ProviderToolCallDetail {
+  const mcp = state.name
+    ? readMcpIdentity(state.name, [...mcpServerNames, "paseo"])
+    : undefined;
+  if (mcp || state.name?.startsWith("mcp_")) {
+    return {
+      type: "unknown",
+      input: stripToolSummary(state.rawInput),
+      output: state.rawOutput ?? (state.textContent ? state.textContent : null),
+    };
+  }
   const input = asRecord(state.rawInput);
   const outputStr =
     typeof state.rawOutput === "string"
@@ -206,11 +268,18 @@ export function buildToolDetail(
     asString(input.command) ??
     (state.kind === "execute" ? state.title : undefined);
   if (state.kind === "execute" || lowerName === "run_command" || command) {
+    const rawOutRec = asRecord(state.rawOutput);
+    const exitCode = asNumber(rawOutRec.exit_code);
+    const shellOutputStr =
+      typeof state.rawOutput === "string"
+        ? state.rawOutput
+        : (asString(rawOutRec.output) ?? outputStr);
     return {
       type: "shell",
       command: command ?? state.title,
       cwd: asString(input.Cwd) ?? asString(input.cwd),
-      output: outputStr,
+      output: shellOutputStr,
+      ...(exitCode !== undefined ? { exitCode } : {}),
     };
   }
 
@@ -253,10 +322,18 @@ export function buildToolDetail(
     lowerName === "view_file"
   ) {
     if (filePath) {
+      const offset = asPositiveInt(input.StartLine);
+      const end = asPositiveInt(input.EndLine);
+      const limit =
+        offset !== undefined && end !== undefined && end >= offset
+          ? end - offset + 1
+          : undefined;
       return {
         type: "read",
         filePath,
         content: outputStr,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(limit !== undefined ? { limit } : {}),
       };
     }
   }

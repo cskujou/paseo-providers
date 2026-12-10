@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
+import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 
@@ -9,6 +10,8 @@ import {
   diagnosticDetails,
   logDiagnostic,
 } from "./diagnostics.js";
+import { stopProcessGroup } from "./process-group.js";
+import { Watch } from "./watch.js";
 
 const permissionRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -57,6 +60,8 @@ interface PendingRpc {
   sessionId?: string;
   resolve(result: unknown): void;
   reject(error: Error): void;
+  timeoutMs: number | null;
+  startedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
 }
 export interface AcpClientOptions {
@@ -65,6 +70,9 @@ export interface AcpClientOptions {
   env?: Record<string, string>;
   skipPermissions?: boolean;
   startupTimeoutMs?: number;
+  watch?: Watch;
+  onStall?(turnId: string): void;
+  mapIncomingFrame?(frame: Record<string, unknown>): Record<string, unknown>;
   onSessionUpdate?(params: AcpSessionUpdateParams): void | Promise<void>;
   onPermissionRequest?(
     params: AcpPermissionRequestParams,
@@ -75,6 +83,7 @@ export interface AcpClientOptions {
 export class AcpClient {
   private readonly child;
   private readonly pending = new Map<string | number, PendingRpc>();
+  private readonly watchTimer: ReturnType<typeof setInterval> | null = null;
   private sequence = 0;
   private stderr = "";
   private failure: AntigravityError | null = null;
@@ -83,12 +92,14 @@ export class AcpClient {
   private updateTail: Promise<void> = Promise.resolve();
   private readonly exited: Promise<void>;
   public readonly skipPermissions: boolean;
+  public readonly watch?: Watch;
   public agentCapabilities: Record<string, unknown> = {};
   public agentVersion = "";
 
   constructor(private readonly options: AcpClientOptions) {
     const { launch, cwd, env } = options;
     this.skipPermissions = Boolean(options.skipPermissions);
+    this.watch = options.watch;
     const acpArgs = this.skipPermissions
       ? [...launch.args, "acp", "--dangerously-skip-permissions"]
       : [...launch.args, "acp"];
@@ -98,6 +109,37 @@ export class AcpClient {
       stdio: "pipe",
       detached: process.platform !== "win32",
     });
+    if (this.watch) {
+      const watch = this.watch;
+      const limits = watch.limits;
+      const interval = Math.max(
+        10,
+        Math.min(
+          500,
+          limits.startup,
+          limits.cancel,
+          limits.quietDiag ?? 120_000,
+          limits.stall ?? 300_000,
+        ),
+      );
+      let lastTick = Date.now();
+      this.watchTimer = setInterval(() => {
+        if (this.closing || this.failure) return;
+        const now = Date.now();
+        if (now - lastTick > interval + 5000 || now < lastTick) {
+          watch.resume(now, lastTick);
+          this.rebasePendingTimers(now);
+        }
+        lastTick = now;
+        const result = watch.check(now);
+        if (result.failure) {
+          this.fail(new AntigravityError(result.failure, "WATCH_TIMEOUT"));
+        } else if (result.stall) {
+          this.options.onStall?.(result.stall);
+        }
+      }, interval);
+      this.watchTimer.unref?.();
+    }
     logDiagnostic("acp.spawn", {
       pid: this.child.pid,
       skipPermissions: this.skipPermissions,
@@ -192,6 +234,48 @@ export class AcpClient {
     });
   }
 
+  private armPendingTimer(
+    id: string | number,
+    method: string,
+    timeoutMs: number,
+  ): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
+      if (!this.pending.has(id)) return;
+      const error = new AntigravityError(
+        "Antigravity ACP " + method + " timed out",
+        "TIMEOUT",
+        diagnosticDetails({ method, requestId: id, timeoutMs }),
+      );
+      logDiagnostic(
+        "acp.rpc_timeout",
+        { pid: this.child.pid, method, requestId: id },
+        error,
+      );
+      this.rejectOne(id, error);
+    }, timeoutMs);
+  }
+
+  private rejectOne(id: string | number, error: Error): void {
+    const item = this.pending.get(id);
+    if (!item) return;
+    this.pending.delete(id);
+    if (item.timer) clearTimeout(item.timer);
+    item.reject(error);
+  }
+
+  private rebasePendingTimers(now: number): void {
+    for (const [id, pending] of this.pending.entries()) {
+      if (!pending.timeoutMs || pending.timeoutMs <= 0) continue;
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.startedAt = now;
+      pending.timer = this.armPendingTimer(
+        id,
+        pending.method,
+        pending.timeoutMs,
+      );
+    }
+  }
+
   async request<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown>,
@@ -202,20 +286,7 @@ export class AcpClient {
     const result = await new Promise<unknown>((resolve, reject) => {
       const timer =
         timeoutMs !== null && timeoutMs > 0
-          ? setTimeout(() => {
-              this.pending.delete(id);
-              const error = new AntigravityError(
-                "Antigravity ACP " + method + " timed out",
-                "TIMEOUT",
-                diagnosticDetails({ method, requestId: id, timeoutMs }),
-              );
-              logDiagnostic(
-                "acp.rpc_timeout",
-                { pid: this.child.pid, method, requestId: id },
-                error,
-              );
-              reject(error);
-            }, timeoutMs)
+          ? this.armPendingTimer(id, method, timeoutMs)
           : null;
       this.pending.set(id, {
         method,
@@ -223,6 +294,8 @@ export class AcpClient {
           typeof params.sessionId === "string" ? params.sessionId : undefined,
         resolve,
         reject,
+        timeoutMs,
+        startedAt: Date.now(),
         timer,
       });
       void this.write({ jsonrpc: "2.0", id, method, params }).catch(
@@ -247,6 +320,8 @@ export class AcpClient {
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watch?.dispose();
     this.rejectPending(
       new AntigravityError("Antigravity ACP closed", "CLOSED"),
     );
@@ -257,39 +332,24 @@ export class AcpClient {
   private async finishClose(): Promise<void> {
     this.child.stdin.end();
     if (await this.exitsWithin(6000)) {
-      await this.terminate("SIGKILL");
+      await stopProcessGroup(this.child.pid, 250);
       return;
     }
-    await this.terminate("SIGTERM");
-    if (await this.exitsWithin(1200)) {
-      await this.terminate("SIGKILL");
-      return;
+    if (process.platform === "win32") {
+      await terminateProcess(this.child, "SIGTERM");
+      if (await this.exitsWithin(1200)) {
+        await terminateProcess(this.child, "SIGKILL");
+        return;
+      }
+      await terminateProcess(this.child, "SIGKILL");
+    } else {
+      await stopProcessGroup(this.child.pid, 1200);
     }
-    await this.terminate("SIGKILL");
     if (!(await this.exitsWithin(1000))) {
       throw new AntigravityError(
         "Antigravity ACP did not close its streams",
         "CLOSE_TIMEOUT",
       );
-    }
-  }
-
-  private async terminate(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
-    if (process.platform === "win32") {
-      await terminateProcess(this.child, signal);
-      return;
-    }
-    if (this.child.pid === undefined) return;
-    try {
-      process.kill(-this.child.pid, signal);
-    } catch (error) {
-      if (
-        !error ||
-        typeof error !== "object" ||
-        !("code" in error) ||
-        error.code !== "ESRCH"
-      )
-        throw error;
     }
   }
 
@@ -319,15 +379,60 @@ export class AcpClient {
       return Promise.reject(
         new AntigravityError("Antigravity ACP closed", "CLOSED"),
       );
+    this.watch?.observe(
+      "out",
+      frame as unknown as AcpStreamMessage,
+      Date.now(),
+    );
+    const seq = this.watch?.activity.writeStart(frame.method, Date.now());
+    const params =
+      frame.params !== null &&
+      typeof frame.params === "object" &&
+      !Array.isArray(frame.params)
+        ? (frame.params as Record<string, unknown>)
+        : undefined;
+    const cancelWritten =
+      this.watch &&
+      frame.method === "session/cancel" &&
+      typeof params?.sessionId === "string"
+        ? this.watch.beginCancelWrite(params.sessionId)
+        : undefined;
     return new Promise((resolve, reject) => {
       this.child.stdin.write(JSON.stringify(frame) + "\n", (error) => {
+        if (seq !== undefined) {
+          this.watch?.activity.writeEnd(seq, !error, Date.now());
+        }
+        if (!error && !this.closing) cancelWritten?.();
         if (error) reject(error);
         else resolve();
       });
     });
   }
 
-  private handleFrame(frame: z.infer<typeof frameSchema>): void {
+  private handleFrame(rawFrame: z.infer<typeof frameSchema>): void {
+    const mapped = this.options.mapIncomingFrame
+      ? (this.options.mapIncomingFrame(
+          rawFrame as unknown as Record<string, unknown>,
+        ) as z.infer<typeof frameSchema>)
+      : rawFrame;
+    if (
+      mapped.method === "session/request_permission" &&
+      mapped.params !== null &&
+      typeof mapped.params === "object" &&
+      !Array.isArray(mapped.params)
+    ) {
+      const toolCall = (mapped.params as { toolCall?: Record<string, unknown> })
+        .toolCall;
+      if (toolCall && toolCall.rawInput === undefined) {
+        toolCall.rawInput = null;
+      }
+    }
+    this.watch?.observe(
+      "in",
+      mapped as unknown as AcpStreamMessage,
+      Date.now(),
+    );
+    const frame = mapped;
     const id = frame.id;
     const method = frame.method;
     if (method && id !== undefined && id !== null) {
@@ -439,6 +544,8 @@ export class AcpClient {
   private fail(error: AntigravityError): void {
     if (this.failure) return;
     this.failure = error;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watch?.dispose();
     if (!this.closing)
       logDiagnostic("acp.transport_failed", { pid: this.child.pid }, error);
     this.rejectPending(error);

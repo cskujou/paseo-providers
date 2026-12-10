@@ -68,6 +68,7 @@ export function useCallback<T extends (...args: never[]) => unknown>(
   deps: DependencyList,
 ): T;
 export function useRef<T>(initialValue: T): { current: T };
+export function useRef<T>(initialValue: T | null): { current: T | null };
 export function useSyncExternalStore<Snapshot>(
   subscribe: (onStoreChange: () => void) => () => void,
   getSnapshot: () => Snapshot,

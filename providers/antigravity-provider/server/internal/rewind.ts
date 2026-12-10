@@ -370,6 +370,37 @@ export async function readUserStepIndices(
   }
 }
 
+export interface DbStepSummary {
+  stepIndex: number;
+  stepType: number;
+}
+
+/** Read minimal `(stepIndex, stepType)` ordering from SQLite when aligning replay compactions without a transcript. */
+export function readConversationStepTypes(
+  nativeSessionId: string,
+  env: Record<string, string | undefined> = process.env,
+): DbStepSummary[] {
+  const dbPath = resolveConversationDbPath(nativeSessionId, env);
+  if (!existsSync(dbPath)) return [];
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
+    const rows = db
+      .prepare("SELECT idx, step_type FROM steps ORDER BY idx ASC")
+      .all();
+    return rows
+      .map((row) => ({
+        stepIndex: Number(row["idx"]),
+        stepType: Number(row["step_type"]),
+      }))
+      .filter((row) => Number.isFinite(row.stepIndex) && row.stepIndex >= 0);
+  } catch {
+    return [];
+  } finally {
+    db?.close();
+  }
+}
+
 async function assertSafeParent(filePath: string): Promise<void> {
   let parent = path.dirname(filePath);
   while (true) {

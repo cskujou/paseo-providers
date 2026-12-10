@@ -30,8 +30,12 @@ import type {
   ProviderSessionConfig,
   ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
+import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { AntigravityUsage } from "../usage.js";
+import { ambiguousServer } from "./mcp-tools.js";
+import { MetaToolCalls } from "./meta-tool-calls.js";
+import { Watch, type Limits, type StallWatchConfig } from "./watch.js";
 import {
   AcpClient,
   type AcpPermissionOutcome,
@@ -50,9 +54,11 @@ import {
   sessionResponseSchema,
   type AcpConfigOption,
 } from "./catalog.js";
+import { mergeReplayCompactionsIntoTimeline } from "./replay-compaction.js";
 import {
   RevertTokenSchema,
   SessionRewindTracker,
+  readConversationStepTypes,
   readConversationTurnError,
   readUserStepIndices,
   type RevertToken,
@@ -69,8 +75,25 @@ import {
   buildToolDetail,
   extractModifiedFilePaths,
   mergeAcpToolCall,
+  resolveDisplayToolName,
   type AcpToolCallState,
 } from "./timeline.js";
+
+const BUILT_IN_COMMANDS = new Set([
+  "goal",
+  "compact",
+  "schedule",
+  "browser",
+  "plan",
+  "grill-me",
+  "teamwork",
+  "learn",
+  "boost",
+  "swarm",
+  "thinking",
+]);
+
+type AntigravityCommand = ProviderCommand & { kind?: "command" | "skill" };
 
 const TERMINATED_ERROR_TEXT = "Agent execution terminated due to error.";
 const MAX_PROMPT_EXECUTION_RETRIES = 2;
@@ -218,6 +241,11 @@ export interface SessionOptions {
   history: "replay" | "skip";
   usage: Pick<AntigravityUsage, "recordTier">;
   emit(event: ProviderEvent): void;
+  limits?: Limits;
+  stallConfig?(): StallWatchConfig;
+  onStall?(turnId: string): void;
+  metaTools?: "proxy" | "upstream";
+  onClose?(): Promise<void> | void;
 }
 
 export class Session {
@@ -242,7 +270,6 @@ export class Session {
   private replayUserStepIndices: number[] = [];
   private replayUserTurnCount = 0;
   private replayCompactions: TranscriptCompactionStep[] = [];
-  private replayCompactionCursor = 0;
   private readonly bufferedReplayItems: TranscriptTimelineItem[] = [];
   private restarting = false;
   private closed = false;
@@ -259,6 +286,20 @@ export class Session {
   private subagentWatch: Promise<void> | null = null;
   private planApproval: { id: string; plan: PlanProposal } | null = null;
   private resolvedPlanRevision?: string;
+  private watch: Watch | undefined;
+  private runtimeFailed = false;
+
+  private mcpServerNames(): readonly string[] {
+    return Object.keys(this.config.mcpServers);
+  }
+
+  getWatch(): Watch | undefined {
+    return this.watch;
+  }
+
+  isUsable(): boolean {
+    return !this.closed && !this.runtimeFailed;
+  }
 
   constructor(private readonly options: SessionOptions) {
     const saved = parsePersistenceConversationId(options.persistence);
@@ -639,9 +680,7 @@ export class Session {
               turn.activity = Promise.withResolvers<void>();
             }
             if (this.activeTurn !== turn) return;
-            if (
-              !this.canAutoRetryAttempt(attemptError, turn, maxRetries)
-            ) {
+            if (!this.canAutoRetryAttempt(attemptError, turn, maxRetries)) {
               this.flushNonErrorDeferredAssistantItems(turn);
               this.closeOpenCompactionMarker(turn);
               throw attemptError;
@@ -877,7 +916,7 @@ export class Session {
               : ("completed" as const),
           rawOutput: task.output,
         };
-        const item = acpToolToTimelineItem(next);
+        const item = acpToolToTimelineItem(next, this.mcpServerNames());
         if (item.detail.type === "shell")
           item.detail = { ...item.detail, exitCode: task.exitCode };
         const fingerprint = JSON.stringify(item);
@@ -1581,26 +1620,30 @@ export class Session {
     this.cancelPendingPermissions();
     const client = this.client;
     this.client = null;
-    if (client) {
-      if (this.conversationId) {
-        await client
-          .request("session/close", { sessionId: this.conversationId }, 1000)
-          .catch(() => undefined);
+    try {
+      if (client) {
+        if (this.conversationId) {
+          await client
+            .request("session/close", { sessionId: this.conversationId }, 1000)
+            .catch(() => undefined);
+        }
+        await client.close().catch(() => undefined);
       }
-      await client.close().catch(() => undefined);
-    }
-    if (this.activeTurn) {
-      const turnId = this.activeTurn.id;
-      this.activeTurn.activity.resolve();
-      this.activeTurn.resolve();
-      this.activeTurn = null;
-      this.finishRunningTools("canceled");
-      this.emit({
-        type: "session.turn",
-        sessionId: this.options.id,
-        turnId,
-        state: "canceled",
-      });
+      if (this.activeTurn) {
+        const turnId = this.activeTurn.id;
+        this.activeTurn.activity.resolve();
+        this.activeTurn.resolve();
+        this.activeTurn = null;
+        this.finishRunningTools("canceled");
+        this.emit({
+          type: "session.turn",
+          sessionId: this.options.id,
+          turnId,
+          state: "canceled",
+        });
+      }
+    } finally {
+      await Promise.resolve(this.options.onClose?.()).catch(() => undefined);
     }
   }
 
@@ -1648,11 +1691,28 @@ export class Session {
   private async createAcpClient(
     historyMode: "replay" | "skip",
   ): Promise<AcpClient> {
+    this.runtimeFailed = false;
+    const watch = new Watch(this.options.limits, this.options.stallConfig);
+    const metaToolCalls = new MetaToolCalls();
+    const metaToolsAmbiguous =
+      this.options.metaTools === "upstream" ||
+      ambiguousServer(this.mcpServerNames()) !== undefined;
+    const restoreMetaTool = (nativeSessionId: string, permission: boolean) =>
+      !metaToolsAmbiguous &&
+      (this.options.metaTools === "proxy" ||
+        (!permission && watch.replaying(nativeSessionId)));
     const client: AcpClient = new AcpClient({
       launch: this.options.launch,
       cwd: this.config.cwd,
       env: this.mergedEnv,
       skipPermissions: this.shouldSkipPermissions(),
+      watch,
+      onStall: this.options.onStall,
+      mapIncomingFrame: (frame) =>
+        metaToolCalls.map(
+          frame as unknown as AcpStreamMessage,
+          restoreMetaTool,
+        ) as unknown as Record<string, unknown>,
       onSessionUpdate: (params) => {
         if (this.client === client) return this.handleSessionUpdate(params);
       },
@@ -1665,6 +1725,7 @@ export class Session {
       },
     });
     this.client = client;
+    this.watch = watch;
 
     try {
       const requestedConfig = { ...this.config };
@@ -1686,7 +1747,6 @@ export class Session {
           this.replayCompactions = compactions.filter(
             (step) => step.status === "completed",
           );
-          this.replayCompactionCursor = 0;
           this.bufferedReplayItems.length = 0;
         }
         this.replayMode = historyMode;
@@ -1733,14 +1793,39 @@ export class Session {
           if (historyMode === "replay") {
             if (this.bufferedReplayItems.length === 0) {
               await this.replayTranscriptHistory();
-            } else {
-              this.flushReplayCompactionsBefore(Number.POSITIVE_INFINITY);
+            } else if (
+              this.replayCompactions.length > 0 &&
+              this.conversationId
+            ) {
+              const [transcriptTimeline, dbStepTypes] = await Promise.all([
+                readTranscriptTimeline(
+                  this.conversationId,
+                  this.mergedEnv,
+                ).catch(() => []),
+                Promise.resolve(
+                  readConversationStepTypes(
+                    this.conversationId,
+                    this.mergedEnv,
+                  ),
+                ),
+              ]);
+              const merged = mergeReplayCompactionsIntoTimeline({
+                items: this.bufferedReplayItems,
+                compactions: this.replayCompactions,
+                userStepIndices: this.replayUserStepIndices,
+                transcriptTimeline,
+                dbStepTypes,
+              });
+              this.bufferedReplayItems.splice(
+                0,
+                this.bufferedReplayItems.length,
+                ...merged,
+              );
             }
           }
         } finally {
           this.replayMode = "none";
           this.replayCompactions = [];
-          this.replayCompactionCursor = 0;
         }
       } else {
         const meta = this.config.systemPrompt
@@ -2174,7 +2259,7 @@ export class Session {
         }
       }
 
-      const item = acpToolToTimelineItem(merged);
+      const item = acpToolToTimelineItem(merged, this.mcpServerNames());
       this.recordOrEmitTimelineItem(item);
       if (
         merged.name === "invoke_subagent" &&
@@ -2313,10 +2398,6 @@ export class Session {
     const text = this.messages.get(id);
     if (!text || !this.conversationId) return;
     const turnIndex = this.replayUserTurnCount++;
-    const userStep = this.replayUserStepIndices[turnIndex];
-    if (userStep !== undefined) {
-      this.flushReplayCompactionsBefore(userStep);
-    }
     const revertToken = await this.rewindTracker.createReplayToken(
       this.conversationId,
       id,
@@ -2330,34 +2411,6 @@ export class Session {
       text,
       revertToken,
     });
-    if (userStep !== undefined) {
-      const isManualCompact = /^\/compact(?:\s|$)/i.test(text.trim());
-      this.flushReplayCompactionsBefore(
-        userStep + 2,
-        isManualCompact ? "manual" : undefined,
-      );
-    }
-  }
-
-  private flushReplayCompactionsBefore(
-    exclusiveStepIndex: number,
-    overrideTrigger?: "auto" | "manual",
-  ): void {
-    while (this.replayCompactionCursor < this.replayCompactions.length) {
-      const compaction = this.replayCompactions[this.replayCompactionCursor]!;
-      if (compaction.stepIndex >= exclusiveStepIndex) break;
-      this.replayCompactionCursor++;
-      this.bufferedReplayItems.push({
-        type: "compaction",
-        id: `history:${compaction.stepIndex}:compaction`,
-        status: "completed",
-        trigger: overrideTrigger ?? compaction.trigger,
-        ...(compaction.preTokens !== undefined
-          ? { preTokens: compaction.preTokens }
-          : {}),
-        timestamp: compaction.timestamp,
-      });
-    }
   }
 
   private handleMetaSessionUpdate(update: Record<string, unknown>): void {
@@ -2376,7 +2429,7 @@ export class Session {
       Array.isArray(update.availableCommands)
     ) {
       this.commands = update.availableCommands
-        .map((cmd): ProviderCommand | null => {
+        .map((cmd): AntigravityCommand | null => {
           const rec =
             typeof cmd === "object" && cmd !== null
               ? (cmd as Record<string, unknown>)
@@ -2391,13 +2444,19 @@ export class Session {
               : {};
           const argumentHint =
             typeof inputRec.hint === "string" ? inputRec.hint : undefined;
-          return { name, description, argumentHint };
+          const commandKind =
+            rec.kind === "command" || rec.kind === "skill"
+              ? rec.kind
+              : BUILT_IN_COMMANDS.has(name)
+                ? "command"
+                : "skill";
+          return { name, description, argumentHint, kind: commandKind };
         })
-        .filter((c): c is ProviderCommand => c !== null);
+        .filter((c): c is AntigravityCommand => c !== null);
       this.emit({
         type: "session.commands",
         sessionId: this.options.id,
-        commands: this.commands,
+        commands: this.commands as ProviderCommand[],
       });
       return;
     }
@@ -2504,10 +2563,10 @@ export class Session {
         sessionId: this.options.id,
         request: {
           id: permissionId,
-          name: toolState.name ?? toolState.title ?? "Antigravity tool",
+          name: resolveDisplayToolName(toolState, this.mcpServerNames()),
           kind: "tool",
           title: toolState.title,
-          detail: buildToolDetail(toolState),
+          detail: buildToolDetail(toolState, this.mcpServerNames()),
           actions,
         },
       });
@@ -2534,6 +2593,7 @@ export class Session {
       this.activeTurn.activity.resolve();
       return;
     }
+    this.runtimeFailed = true;
     this.subagents?.finish("failed");
     if (this.activeTurn) {
       const turnId = this.activeTurn.id;
@@ -2575,7 +2635,7 @@ export class Session {
       if (state.status !== "pending" && state.status !== "in_progress")
         continue;
       this.toolCalls.set(id, { ...state, status: "failed" });
-      const item = acpToolToTimelineItem(state);
+      const item = acpToolToTimelineItem(state, this.mcpServerNames());
       if (status === "failed") {
         this.emitItem({
           ...item,

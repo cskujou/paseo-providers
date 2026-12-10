@@ -25,7 +25,14 @@ let registry;
 let contribution;
 try {
   await mkdir(path.dirname(host), { recursive: true });
-  await writeFile(path.join(temporary, "package.json"), '{"type":"module"}');
+  await writeFile(
+    path.join(temporary, "package.json"),
+    JSON.stringify({
+      name: "@getpaseo/server",
+      version: serverVersion,
+      type: "module",
+    }),
+  );
   const source = await readFile(original, "utf8");
   const resolved = source.replace(/from "([^"]+)"/g, (match, specifier) => {
     if (specifier.startsWith("node:")) return match;
@@ -50,12 +57,46 @@ try {
   );
   const exports = runInThisContext(compiled.serverBundle)(originalRequire);
   let registration;
+  const settingsMap = new Map();
+  const hookCleanups = [];
   contribution = exports.default({
     registerProvider(value) {
       registration = value;
     },
     registerUsageSource() {},
+    registerSettings(def) {
+      const state = {
+        status: "ready",
+        revision: "rev-1",
+        values: def.schema.parse({}),
+      };
+      settingsMap.set(def.id, state);
+      return {
+        async read() {
+          return state;
+        },
+        subscribe() {
+          return () => {};
+        },
+      };
+    },
+    on(_name, _handler) {
+      const cleanup = () => {};
+      hookCleanups.push(cleanup);
+      return cleanup;
+    },
   });
+  for (const requiredSetting of [
+    "usage-quota",
+    "stall-recovery",
+    "mcp-lazy-proxy",
+    "auto-compact",
+    "title-sync",
+  ]) {
+    if (!settingsMap.has(requiredSetting)) {
+      throw new Error(`Expected setting "${requiredSetting}" to register`);
+    }
+  }
   if (!registration)
     throw new Error("Compiled plugin did not register a provider");
   const logger = { warn() {} };
@@ -167,7 +208,11 @@ try {
     );
     await session.setModel("claude-opus-5-5");
     await session.setThinkingOption("high");
-    await session.setFeature("agent", "review");
+    if (typeof session.applyOptions === "function") {
+      await session.applyOptions({ agent: "review" });
+    } else {
+      await session.setFeature("agent", "review");
+    }
     let rejectedMode;
     try {
       await session.setMode("plan");
@@ -216,7 +261,13 @@ try {
         },
         rejectedMode,
         drainOrder,
-        features: restored.features.map((f) => ({ id: f.id, value: f.value })),
+        features:
+          typeof restored.currentOptions === "function"
+            ? Object.entries(restored.currentOptions()).map(([id, value]) => ({
+                id,
+                value,
+              }))
+            : restored.features.map((f) => ({ id: f.id, value: f.value })),
         turns: events
           .filter((e) => e.type.startsWith("turn_"))
           .map((e) => e.type),
@@ -437,7 +488,10 @@ try {
             e.item.detail.type === "sub_agent" &&
             !!e.item.detail.childSessionId,
         ),
-        historyEvents: session.subagentHistory().length,
+        historyEvents:
+          typeof session.subagentHistory === "function"
+            ? session.subagentHistory().length
+            : session.importedHistory().providerSubagentEvents.length,
         parentFinalText: result.finalText,
       }),
     );
@@ -546,9 +600,35 @@ try {
     let resetState = true;
     const mockClientRequire = (specifier) => {
       if (specifier === "zod") return originalRequire("zod");
-      if (specifier === "@getpaseo/plugin/client") return {};
+      if (specifier === "@getpaseo/plugin") {
+        return { defineSettings: (def) => def };
+      }
+      if (specifier === "@getpaseo/plugin/client") {
+        return {
+          defineTranslations: (def) => ({
+            ...def,
+            message: (key) => ({
+              key,
+              fallback: def?.resources?.en?.[key] ?? key,
+            }),
+          }),
+          useSettings: () => ({ status: "loading" }),
+          useTranslation: () => ({ locale: "en", t: (k) => k }),
+        };
+      }
       if (specifier === "@getpaseo/plugin/client/ui") {
-        return { Icon: "Icon", StreamedText: "StreamedText" };
+        return {
+          Icon: "Icon",
+          StreamedText: "StreamedText",
+          Loading: "Loading",
+          SettingsAction: "SettingsAction",
+          SettingsCard: "SettingsCard",
+          SettingsInput: "SettingsInput",
+          SettingsRow: "SettingsRow",
+          SettingsSection: "SettingsSection",
+          SettingsSwitch: "SettingsSwitch",
+          useToast: () => ({ show() {}, error() {} }),
+        };
       }
       if (specifier === "react-native") {
         return { View: "View", Text: "Text", Pressable: "Pressable" };
@@ -567,6 +647,7 @@ try {
             fn();
           },
           useMemo: (fn) => fn(),
+          useRef: (initialValue) => ({ current: initialValue }),
           useState: (initial) => {
             if (resetState) {
               stateSlot = typeof initial === "function" ? initial() : initial;
@@ -585,6 +666,7 @@ try {
     const clientExports = runInThisContext(compiled.clientBundle)(
       mockClientRequire,
     );
+    let settingsScreen;
     let transformer;
     let renderer;
     const cleanup = clientExports.default({
@@ -608,6 +690,10 @@ try {
           }),
         },
       },
+      addSettingsScreen(value) {
+        settingsScreen = value;
+        return () => {};
+      },
       addTimelineTransformer(value) {
         transformer = value;
         return () => {};
@@ -618,8 +704,10 @@ try {
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    if (!transformer || !renderer) {
-      throw new Error("Client contribution did not register timeline hooks");
+    if (!transformer || !renderer || !settingsScreen) {
+      throw new Error(
+        "Client contribution did not register settings and timeline hooks",
+      );
     }
 
     const emptyResult = transformer.transform({

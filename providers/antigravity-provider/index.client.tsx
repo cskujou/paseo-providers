@@ -3,6 +3,8 @@ import {
   createAgentProviderDirectory,
   createInlineThinkingComponent,
 } from "./client/inline-thinking.js";
+import { messages } from "./client/messages.js";
+import { PluginSettingsScreen } from "./client/settings-screen.js";
 import {
   INLINE_THINKING_KIND,
   INLINE_THINKING_VERSION,
@@ -12,6 +14,13 @@ import {
 export default function contribute(client: PluginClientContext) {
   const directory = createAgentProviderDirectory(client.paseo);
   const InlineThinking = createInlineThinkingComponent(directory);
+
+  const removeSettings = client.addSettingsScreen({
+    id: "antigravity-settings",
+    title: messages.message("screenTitle"),
+    icon: "SlidersHorizontal",
+    Component: PluginSettingsScreen,
+  });
 
   const removeRenderer = client.addTimelineRenderer({
     kind: INLINE_THINKING_KIND,
@@ -43,6 +52,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     directory.dispose();
+    void removeSettings();
     void removeTransformer();
     void removeRenderer();
   };

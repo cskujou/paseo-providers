@@ -100,6 +100,37 @@ describe("core patches", () => {
     expect(patched).toContain("async replayBinding()");
   });
 
+  it("patches Paseo 0.18+ parseProviderEvent normalizeConnection and stays idempotent", async () => {
+    const modern = coreLines
+      .join("\n")
+      .replace(
+        "    async revert(messageId, scope) {",
+        "    async replayBinding() {\n        await this.ensureReplay();\n        this.replay = { persistence, config: this.bridge.config, messageId, scope, closed: false };\n    }\n    async revert(messageId, scope) {",
+      )
+      .replace(
+        "        onEvent: (listener) => connection.onEvent((event) => listener(ProviderEventSchema.parse(event))),",
+        [
+          "        onEvent: (listener) => connection.onEvent((event) => {",
+          "            // An event kind this daemon does not know is dropped; the connection stays open.",
+          "            const parsed = parseProviderEvent(event);",
+          "            if (parsed)",
+          "                listener(parsed);",
+          "        }),",
+        ].join("\n"),
+      );
+    const root = await fakeServer({ [corePath]: modern });
+    const first = await run(root);
+    expect(first.code).toBe(0);
+    const patched = await readFile(path.join(root, corePath), "utf8");
+    expect(patched).toContain("const parsed = parseProviderEvent(event);");
+    expect(patched).toContain("if (!parsed)");
+    expect(patched).toContain("firstPromptPreview: z.string().optional()");
+    const second = await run(root);
+    expect(second.code).toBe(0);
+    expect(second.output).toContain("already patched");
+    expect(await readFile(path.join(root, corePath), "utf8")).toBe(patched);
+  });
+
   it("fails loudly when the host revert code no longer matches", async () => {
     const changed = coreLines.filter(
       (line) => !line.startsWith("        await this.bridge.revert"),

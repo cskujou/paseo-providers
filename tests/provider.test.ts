@@ -2327,4 +2327,147 @@ describe("Antigravity provider public contract", () => {
       "compaction:auto:215000",
     ]);
   });
+
+  it("places mid-turn auto-compactions at their intra-turn boundary during ACP session/load rather than after the final answer", async () => {
+    const h = await harness({ FIXTURE_LOAD_MIDTURN_COMPACT: "1" });
+    const dbDir = path.join(
+      h.cwd,
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+    );
+    await mkdir(dbDir, { recursive: true });
+    const db = new DatabaseSync(path.join(dbDir, "fixture.db"));
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)",
+    );
+    const varint = (v: number): Buffer => {
+      const out: number[] = [];
+      let n = v;
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80);
+        n = Math.floor(n / 128);
+      }
+      out.push(n);
+      return Buffer.from(out);
+    };
+    const metaWithTokens = (tokens: number): Buffer => {
+      const usage = Buffer.concat([
+        varint(2 << 3),
+        varint(10_000),
+        varint(5 << 3),
+        varint(tokens - 10_000),
+      ]);
+      return Buffer.concat([varint((9 << 3) | 2), varint(usage.length), usage]);
+    };
+    const insert = db.prepare("INSERT INTO steps VALUES (?, ?, 3, ?, ?)");
+    const empty = Buffer.alloc(0);
+    insert.run(0, 14, empty, empty);
+    insert.run(1, 15, empty, empty);
+    insert.run(2, 14, empty, empty);
+    insert.run(3, 15, empty, empty);
+    insert.run(4, 132, empty, empty);
+    insert.run(5, 23, metaWithTokens(527_782), empty);
+    insert.run(6, 15, empty, empty);
+    insert.run(7, 132, empty, empty);
+    insert.run(8, 15, empty, empty);
+    db.close();
+
+    const transcriptDir = path.join(
+      h.cwd,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "fixture",
+      ".system_generated",
+      "logs",
+    );
+    await mkdir(transcriptDir, { recursive: true });
+    await writeFile(
+      path.join(transcriptDir, "transcript.jsonl"),
+      [
+        { step_index: 0, type: "USER_INPUT", content: "u1" },
+        { step_index: 1, type: "PLANNER_RESPONSE", content: "a1" },
+        { step_index: 2, type: "USER_INPUT", content: "implement feature" },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          thinking: "Planning changes",
+          tool_calls: [
+            { name: "read_file", args: { AbsolutePath: "/repo/a.ts" } },
+          ],
+        },
+        {
+          step_index: 4,
+          type: "GENERIC",
+          content: "ok",
+          status: "DONE",
+        },
+        {
+          step_index: 5,
+          type: "CHECKPOINT",
+          status: "DONE",
+          content: "# Resuming from a compaction",
+          created_at: "2026-12-09T17:31:01.000Z",
+        },
+        {
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          thinking: "Resuming after compaction",
+          tool_calls: [
+            { name: "edit_file", args: { TargetFile: "/repo/b.ts" } },
+          ],
+        },
+        {
+          step_index: 7,
+          type: "GENERIC",
+          content: "ok",
+          status: "DONE",
+        },
+        {
+          step_index: 8,
+          type: "PLANNER_RESPONSE",
+          content: "Final complete answer",
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n"),
+      "utf8",
+    );
+
+    await h.open({
+      history: "replay",
+      persistence: { version: 1, data: { conversationId: "fixture" } },
+    });
+
+    const summary = h.events
+      .filter((event) => event.type === "timeline.item")
+      .map((event) => {
+        const item = event.item;
+        if (item.type === "user_message" || item.type === "assistant_message") {
+          return `${item.type}:${item.text}`;
+        }
+        if (item.type === "reasoning") {
+          return `reasoning:${item.text}`;
+        }
+        if (item.type === "tool_call") {
+          return `tool:${item.name}`;
+        }
+        if (item.type === "compaction") {
+          return `compaction:${item.trigger}:${item.preTokens}`;
+        }
+        return item.type;
+      });
+    expect(summary).toEqual([
+      "user_message:u1",
+      "assistant_message:a1",
+      "user_message:implement feature",
+      "reasoning:Planning changes",
+      "tool:read_file",
+      "compaction:auto:527782",
+      "reasoning:Resuming after compaction",
+      "tool:edit_file",
+      "assistant_message:Final complete answer",
+    ]);
+  });
 });

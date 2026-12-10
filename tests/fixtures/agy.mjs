@@ -243,6 +243,33 @@ input.on("line", (line) => {
         process.stdout.write(frames.map(frame).join(""));
         break;
       }
+      if (process.env.FIXTURE_LOAD_MIDTURN_COMPACT === "1") {
+        const frames = [
+          chunk("user_message_chunk", "u1", "u1"),
+          chunk("agent_message_chunk", "a1", "a1"),
+          chunk("user_message_chunk", "implement feature", "u2"),
+          chunk("agent_thought_chunk", "Planning changes", "t1"),
+          update("tool_call", {
+            toolCallId: "tc-before",
+            title: "read_file",
+            kind: "read",
+            status: "completed",
+            rawInput: { filePath: "/repo/a.ts" },
+          }),
+          chunk("agent_thought_chunk", "Resuming after compaction", "t2"),
+          update("tool_call", {
+            toolCallId: "tc-after",
+            title: "edit_file",
+            kind: "edit",
+            status: "completed",
+            rawInput: { filePath: "/repo/b.ts" },
+          }),
+          chunk("agent_message_chunk", "Final complete answer", "a2"),
+          { id: f.id, result: { configOptions: options() } },
+        ];
+        process.stdout.write(frames.map(frame).join(""));
+        break;
+      }
       const ids = process.env.FIXTURE_MESSAGE_IDS === "1";
       const frames = [
         chunk("user_message_chunk", "u1", ids ? "u1" : undefined),

@@ -91,6 +91,7 @@ export interface AccessibilityProps {
   accessible?: boolean;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  accessibilityLanguage?: string;
   accessibilityRole?: "none" | "button" | "link" | "header" | "text" | "summary";
   accessibilityState?: {
     disabled?: boolean;
