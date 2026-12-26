@@ -821,6 +821,68 @@ describe("Antigravity provider public contract", () => {
       "running",
       "completed",
     ]);
+    // Pre-end_turn messages and tools must NOT be re-emitted as history duplicates;
+    // only the post-end_turn continuation reply ("ALL_DUPLICATES_DONE") is forwarded once.
+    const assistantTexts = h.events
+      .filter((e) => e.type === "timeline.item")
+      .map((e) => e.item)
+      .filter(
+        (item): item is Extract<typeof item, { type: "assistant_message" }> =>
+          item.type === "assistant_message",
+      )
+      .map((item) => item.text);
+    expect(
+      assistantTexts.filter((text) => text === "waiting on study 2"),
+    ).toHaveLength(1);
+    expect(
+      assistantTexts.filter((text) => text === "ALL_DUPLICATES_DONE"),
+    ).toHaveLength(1);
+    const historyToolCalls = h.events
+      .filter((e) => e.type === "timeline.item")
+      .map((e) => e.item)
+      .filter(
+        (item): item is Extract<typeof item, { type: "tool_call" }> =>
+          item.type === "tool_call" && item.id.includes(":history:"),
+      );
+    expect(historyToolCalls).toHaveLength(0);
+  });
+
+  it("does not duplicate reasoning, tools, or final answer when background tasks already completed over live ACP before end_turn", async () => {
+    const h = await harness();
+    await h.open();
+    await h.prompt("already-streamed", "background-already-streamed");
+    await h.wait("session.turn", (e) => e.state === "completed");
+
+    const items = h.events
+      .filter((e) => e.type === "timeline.item")
+      .map((e) => e.item);
+    const assistants = items.filter(
+      (item): item is Extract<typeof item, { type: "assistant_message" }> =>
+        item.type === "assistant_message",
+    );
+    const reasonings = items.filter(
+      (item): item is Extract<typeof item, { type: "reasoning" }> =>
+        item.type === "reasoning",
+    );
+    const tools = items.filter(
+      (item): item is Extract<typeof item, { type: "tool_call" }> =>
+        item.type === "tool_call",
+    );
+    const notices = h.events.filter((e) => e.type === "session.notice");
+
+    expect(assistants.map((item) => item.text)).toEqual(["FINAL_ANSWER_ONCE"]);
+    expect(reasonings.map((item) => item.text)).toEqual([
+      "starting background command",
+      "analyzing test results",
+      "writing final summary",
+    ]);
+    const uniqueTools = new Map(tools.map((item) => [item.id, item]));
+    expect([...uniqueTools.values()].map((item) => item.name)).toEqual([
+      "run_command",
+      "read_file",
+    ]);
+    expect(tools.some((item) => item.id.includes(":history:"))).toBe(false);
+    expect(notices).toHaveLength(0);
   });
 
   it("passes upstream code and detail to the failed turn and preserves the process for a follow-up", async () => {
@@ -1911,6 +1973,8 @@ describe("Antigravity provider public contract", () => {
             header: "Response",
             options: [{ label: "Red" }, { label: "Blue" }],
             multiSelect: false,
+            allowOther: true,
+            isOther: true,
           },
         ],
       },
@@ -1942,6 +2006,349 @@ describe("Antigravity provider public contract", () => {
         event.item.type === "assistant_message" ? event.item.text : "",
       );
     expect(answered.some((text) => text.includes("Red"))).toBe(true);
+  });
+
+  it("settles ask_question turns when agy leaves the tool pending, accepts custom answers, and protects idle runtime", async () => {
+    const h = await harness();
+    await h.open({
+      config: {
+        cwd: h.cwd,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        persist: true,
+      },
+    });
+    await h.prompt("ask-pending", "ask-pending-end");
+    const permission = await h.wait(
+      "session.permission",
+      (event) => event.request.kind === "question",
+    );
+    expect(permission.request).toMatchObject({
+      name: "ask_question",
+      title: "Question",
+      input: {
+        questions: [
+          {
+            question: "Which exam format?",
+            header: "Question 1",
+            options: [{ label: "312" }, { label: "311" }],
+            multiSelect: false,
+            allowOther: true,
+            isOther: true,
+          },
+          {
+            question: "How many questions per chapter?",
+            header: "Question 2",
+            options: [{ label: "12-15" }, { label: "8-10" }],
+            multiSelect: false,
+            allowOther: true,
+            isOther: true,
+          },
+        ],
+      },
+    });
+    await h.wait("session.turn", (event) => event.state === "completed");
+    const settledTool = h.events.find(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "tool_call" &&
+        event.item.id.endsWith(":ask-pending-1") &&
+        event.item.status === "completed",
+    );
+    expect(settledTool).toBeDefined();
+
+    await h.connection.send({
+      type: "session.can_stop_runtime",
+      requestId: "idle-with-question",
+      sessionId: "s",
+    });
+    const idleWhileWaiting = await h.wait(
+      "session.can_stop_runtime",
+      (event) => event.requestId === "idle-with-question",
+    );
+    expect(idleWhileWaiting.canStop).toBe(false);
+
+    const firstTurn = h.events.find(
+      (event) => event.type === "session.turn" && event.state === "completed",
+    );
+    await h.connection.send({
+      type: "session.permission",
+      sessionId: "s",
+      permissionId: permission.request.id,
+      response: {
+        behavior: "allow",
+        updatedInput: {
+          answers: {
+            "Question 1": "312 心理学统考风格",
+            "Question 2": "每章约 40 题，直接替换",
+          },
+        },
+      },
+    });
+    await h.wait(
+      "session.turn",
+      (event) =>
+        event.state === "completed" &&
+        event.turnId !==
+          (firstTurn?.type === "session.turn" ? firstTurn.turnId : ""),
+    );
+    const replies = h.events
+      .filter((event) => event.type === "timeline.item")
+      .filter((event) => event.item.type === "assistant_message")
+      .map((event) =>
+        event.item.type === "assistant_message" ? event.item.text : "",
+      );
+    expect(
+      replies.some(
+        (text) =>
+          text.includes("312 心理学统考风格") &&
+          text.includes("每章约 40 题，直接替换"),
+      ),
+    ).toBe(true);
+  });
+
+  it("restores unanswered ask_question across reopen (including after dismiss) and clears it once replied", async () => {
+    const h = await harness();
+    const persistedConfig = {
+      cwd: h.cwd,
+      env: {},
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+    await h.open({ config: persistedConfig });
+    await h.prompt("ask-persist", "ask-color");
+    const firstPermission = await h.wait(
+      "session.permission",
+      (event) => event.request.kind === "question",
+    );
+    await h.wait("session.turn", (event) => event.state === "completed");
+
+    // Dismissing the card closes it live, without erasing the unanswered question for reopen.
+    await h.connection.send({
+      type: "session.permission",
+      sessionId: "s",
+      permissionId: firstPermission.request.id,
+      response: { behavior: "deny", message: "Dismissed by user" },
+    });
+    await h.wait(
+      "session.permission_resolved",
+      (event) => event.permissionId === firstPermission.request.id,
+    );
+
+    const latestPersistence = [...h.events]
+      .reverse()
+      .find((event) => event.type === "session.persistence");
+    expect(latestPersistence?.type).toBe("session.persistence");
+    const savedPersistence =
+      latestPersistence?.type === "session.persistence"
+        ? latestPersistence.persistence
+        : undefined;
+
+    await h.connection.send({
+      type: "session.close",
+      requestId: "close-1",
+      sessionId: "s",
+    });
+    await h.wait("session.closed", (event) => event.sessionId === "s");
+
+    // Reopen with history: "skip" (normal resumed session) — question card must come back.
+    const beforeReopen = h.events.length;
+    await h.connection.send({
+      type: "session.open",
+      requestId: "open-2",
+      sessionId: "s2",
+      history: "skip",
+      config: persistedConfig,
+      persistence: savedPersistence,
+    });
+    await h.wait("session.ready", (event) => event.requestId === "open-2");
+    const restored = h.events
+      .slice(beforeReopen)
+      .find(
+        (event) =>
+          event.type === "session.permission" &&
+          event.sessionId === "s2" &&
+          event.request.kind === "question",
+      );
+    expect(restored).toBeDefined();
+    expect(
+      restored?.type === "session.permission" ? restored.request : null,
+    ).toMatchObject({
+      name: "ask_question",
+      input: {
+        questions: [
+          {
+            question: "Pick a color",
+            allowOther: true,
+            isOther: true,
+          },
+        ],
+      },
+    });
+
+    // Replying via a normal prompt dismisses the open question and clears persisted state.
+    const beforeReply = h.events.length;
+    await h.connection.send({
+      type: "session.prompt",
+      sessionId: "s2",
+      prompt: {
+        clientMessageId: "manual-reply",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "Green (custom)" }],
+        },
+      },
+    });
+    await h.wait(
+      "session.permission_resolved",
+      (event) => event.sessionId === "s2",
+    );
+    await h.wait(
+      "session.turn",
+      (event) => event.sessionId === "s2" && event.state === "completed",
+    );
+    const persistenceAfterReply = h.events
+      .slice(beforeReply)
+      .reverse()
+      .find(
+        (event) =>
+          event.type === "session.persistence" && event.sessionId === "s2",
+      );
+    await h.connection.send({
+      type: "session.close",
+      requestId: "close-2",
+      sessionId: "s2",
+    });
+    await h.wait("session.closed", (event) => event.sessionId === "s2");
+
+    const beforeReopen3 = h.events.length;
+    await h.connection.send({
+      type: "session.open",
+      requestId: "open-3",
+      sessionId: "s3",
+      history: "skip",
+      config: persistedConfig,
+      persistence:
+        persistenceAfterReply?.type === "session.persistence"
+          ? persistenceAfterReply.persistence
+          : undefined,
+    });
+    await h.wait("session.ready", (event) => event.requestId === "open-3");
+    const resurrected = h.events
+      .slice(beforeReopen3)
+      .find(
+        (event) =>
+          event.type === "session.permission" &&
+          event.sessionId === "s3" &&
+          event.request.kind === "question",
+      );
+    expect(resurrected).toBeUndefined();
+  });
+
+  it("restores unanswered ask_question from ACP replay and transcript JSON string, skipping answered ones", async () => {
+    // 1. Unanswered ACP replay
+    const hReplay = await harness({ FIXTURE_LOAD_ASK_UNANSWERED: "1" });
+    await hReplay.open({
+      history: "replay",
+      persistence: { version: 1, data: { conversationId: "fixture" } },
+    });
+    expect(
+      hReplay.events.some(
+        (event) =>
+          event.type === "session.permission" &&
+          event.request.kind === "question" &&
+          event.request.name === "ask_question",
+      ),
+    ).toBe(true);
+
+    // 2. Answered ACP replay — must NOT reopen question
+    const hAnswered = await harness({ FIXTURE_LOAD_ASK_ANSWERED: "1" });
+    await hAnswered.open({
+      history: "replay",
+      persistence: { version: 1, data: { conversationId: "fixture" } },
+    });
+    expect(
+      hAnswered.events.some(
+        (event) =>
+          event.type === "session.permission" &&
+          event.request.kind === "question",
+      ),
+    ).toBe(false);
+
+    // 3. Transcript JSON-stringified ask_question without subsequent USER_INPUT
+    const hTranscript = await harness({ FIXTURE_EMPTY_LOAD: "1" });
+    const convId = "11111111-2222-3333-4444-555555555555";
+    const logsDir = path.join(
+      hTranscript.cwd,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      convId,
+      ".system_generated",
+      "logs",
+    );
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      path.join(logsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\n帮我出题\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "请确认题型",
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    question: "选择哪套题型？",
+                    options: ["312 心理学", "311 教育学"],
+                    is_multi_select: false,
+                  },
+                ]),
+              },
+            },
+          ],
+        }),
+      ].join("\n") + "\n",
+    );
+    await hTranscript.open({
+      history: "skip",
+      persistence: { version: 1, data: { conversationId: convId } },
+    });
+    const restoredFromTranscript = hTranscript.events.find(
+      (event) =>
+        event.type === "session.permission" &&
+        event.request.kind === "question",
+    );
+    expect(restoredFromTranscript).toBeDefined();
+    expect(
+      restoredFromTranscript?.type === "session.permission"
+        ? restoredFromTranscript.request
+        : null,
+    ).toMatchObject({
+      name: "ask_question",
+      title: "选择哪套题型？",
+      input: {
+        questions: [
+          {
+            question: "选择哪套题型？",
+            allowOther: true,
+            isOther: true,
+          },
+        ],
+      },
+    });
   });
 
   it("passes --dangerously-skip-permissions in full-access mode and restarts when toggling", async () => {

@@ -230,6 +230,66 @@ input.on("line", (line) => {
         reply(f, { configOptions: options() });
         break;
       }
+      if (process.env.FIXTURE_LOAD_ASK_UNANSWERED === "1") {
+        const frames = [
+          chunk("user_message_chunk", "help me pick", "u1"),
+          update("tool_call", {
+            toolCallId: "ask-replay-1",
+            name: "ask_question",
+            kind: "other",
+            title: "Run ask_question",
+            status: "completed",
+            rawInput: {
+              questions: [
+                {
+                  question: "Pick a color",
+                  options: ["Red", "Blue"],
+                  is_multi_select: false,
+                },
+              ],
+            },
+          }),
+          chunk(
+            "agent_message_chunk",
+            "\nPick a color\n- [1] Red\n- [2] Blue\n",
+            "a1",
+          ),
+          { id: f.id, result: { configOptions: options() } },
+        ];
+        process.stdout.write(frames.map(frame).join(""));
+        break;
+      }
+      if (process.env.FIXTURE_LOAD_ASK_ANSWERED === "1") {
+        const frames = [
+          chunk("user_message_chunk", "help me pick", "u1"),
+          update("tool_call", {
+            toolCallId: "ask-replay-1",
+            name: "ask_question",
+            kind: "other",
+            title: "Run ask_question",
+            status: "completed",
+            rawInput: {
+              questions: [
+                {
+                  question: "Pick a color",
+                  options: ["Red", "Blue"],
+                  is_multi_select: false,
+                },
+              ],
+            },
+          }),
+          chunk(
+            "agent_message_chunk",
+            "\nPick a color\n- [1] Red\n- [2] Blue\n",
+            "a1",
+          ),
+          chunk("user_message_chunk", "Purple", "u2"),
+          chunk("agent_message_chunk", "Great, Purple it is.", "a2"),
+          { id: f.id, result: { configOptions: options() } },
+        ];
+        process.stdout.write(frames.map(frame).join(""));
+        break;
+      }
       if (process.env.FIXTURE_LOAD_COMPACT === "1") {
         const frames = [
           chunk("user_message_chunk", "u1", "u1"),
@@ -502,6 +562,100 @@ input.on("line", (line) => {
               ),
             50,
           );
+        break;
+      }
+      if (text === "background-already-streamed") {
+        const logs = path.join(
+          process.env.HOME,
+          ".gemini",
+          "antigravity-cli",
+          "brain",
+          "fixture",
+          ".system_generated",
+          "logs",
+        );
+        mkdirSync(logs, { recursive: true });
+        const file = path.join(logs, "transcript_full.jsonl");
+        const records = [
+          {
+            type: "USER_INPUT",
+            step_index: 0,
+            content: "background-already-streamed",
+          },
+          {
+            type: "PLANNER_RESPONSE",
+            step_index: 1,
+            status: "DONE",
+            thinking: "starting background command",
+            tool_calls: [
+              { name: "run_command", args: { CommandLine: "npm test" } },
+            ],
+          },
+          {
+            type: "GENERIC",
+            step_index: 2,
+            status: "RUNNING",
+            content:
+              "Tool is running as a background task with task id: fixture/task-2",
+          },
+          {
+            type: "SYSTEM_MESSAGE",
+            step_index: 3,
+            status: "DONE",
+            content:
+              'Task id "fixture/task-2" finished with result:\nCommand exited with code 0.',
+          },
+          {
+            type: "PLANNER_RESPONSE",
+            step_index: 4,
+            status: "DONE",
+            thinking: "analyzing test results",
+            tool_calls: [{ name: "read_file", args: { Path: "summary.txt" } }],
+          },
+          {
+            type: "GENERIC",
+            step_index: 5,
+            status: "DONE",
+            content: "all green",
+          },
+          {
+            type: "PLANNER_RESPONSE",
+            step_index: 6,
+            status: "DONE",
+            thinking: "writing final summary",
+            content: "FINAL_ANSWER_ONCE",
+          },
+        ];
+        writeFileSync(
+          file,
+          records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+        );
+        send(chunk("agent_thought_chunk", "starting background command", "t1"));
+        send(
+          update("tool_call", {
+            toolCallId: "bg-1",
+            name: "run_command",
+            kind: "execute",
+            status: "completed",
+            rawInput: { CommandLine: "npm test" },
+            rawOutput:
+              "Tool is running as a background task with task id: fixture/task-2",
+          }),
+        );
+        send(chunk("agent_thought_chunk", "analyzing test results", "t2"));
+        send(
+          update("tool_call", {
+            toolCallId: "read-1",
+            name: "read_file",
+            kind: "read",
+            status: "completed",
+            rawInput: { Path: "summary.txt" },
+            rawOutput: "all green",
+          }),
+        );
+        send(chunk("agent_thought_chunk", "writing final summary", "t3"));
+        send(chunk("agent_message_chunk", "FINAL_ANSWER_ONCE", "m1"));
+        reply(f, { stopReason: "end_turn" });
         break;
       }
       if (text === "background-duplicate-commands") {
@@ -1200,6 +1354,41 @@ input.on("line", (line) => {
         );
         send(chunk("user_message_chunk", text));
         send(chunk("agent_message_chunk", "ECHO_OK"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "ask-pending-end") {
+        send(chunk("user_message_chunk", text));
+        send(
+          update("tool_call", {
+            toolCallId: "ask-pending-1",
+            name: "ask_question",
+            kind: "other",
+            title: "Run ask_question",
+            status: "pending",
+            rawInput: {
+              questions: [
+                {
+                  question: "Which exam format?",
+                  options: ["312", "311"],
+                  is_multi_select: false,
+                },
+                {
+                  question: "How many questions per chapter?",
+                  options: ["12-15", "8-10"],
+                  is_multi_select: false,
+                },
+              ],
+            },
+          }),
+        );
+        send(
+          chunk(
+            "agent_message_chunk",
+            "\nWhich exam format?\n- [1] 312\n- [2] 311\n",
+          ),
+        );
+        // Intentionally omit tool_call_update(completed) to match real agy 1.6.4.
         reply(f, { stopReason: "end_turn" });
         break;
       }

@@ -64,6 +64,7 @@ import {
   type RevertToken,
 } from "./rewind.js";
 import {
+  readConversationRecords,
   readTranscriptCompactionSteps,
   readTranscriptTimeline,
   statTranscriptOffset,
@@ -128,6 +129,19 @@ const FILE_EDIT_TOOL_NAMES = new Set([
 const NON_RETRYABLE_ERROR_PATTERN =
   /\b(unauthenticated|unauthorized|not logged in|sign[- ]?in|log[- ]?in|invalid[_ ]?api[_ ]?key|invalid[_ ]?grant|credits? balance is too low|insufficient[_ ]?(?:credits|funds)|billing|payment required|content safety|safety filters?|policy violation|prohibited content|INVALID_ARGUMENT|NOT_FOUND|PERMISSION_DENIED)\b/i;
 
+const askQuestionSchema = z.object({
+  question: z.string().min(1),
+  options: z.array(z.string()),
+  isMultiSelect: z.boolean(),
+});
+
+const pendingAskQuestionSchema = z.object({
+  toolCallId: z.string().min(1),
+  questions: z.array(askQuestionSchema).min(1),
+});
+
+type PersistedAskQuestion = z.infer<typeof pendingAskQuestionSchema>;
+
 const persistenceDataSchema = z
   .object({
     conversationId: z.string().min(1).optional(),
@@ -140,6 +154,7 @@ const persistenceDataSchema = z
       .string()
       .regex(/^[a-f0-9]{64}$/)
       .optional(),
+    pendingAskQuestions: z.array(pendingAskQuestionSchema).optional(),
   })
   .refine((d) => Boolean(d.conversationId || d.sessionId), {
     message: "Expected conversationId or sessionId in Antigravity persistence",
@@ -154,6 +169,7 @@ export function parsePersistenceConversationId(
   thinkingOption?: string;
   settings?: Record<string, string>;
   resolvedPlanRevision?: string;
+  pendingAskQuestions?: PersistedAskQuestion[];
 } {
   if (!persistence) return { conversationId: null };
   if (persistence.version !== 1)
@@ -175,6 +191,7 @@ export function parsePersistenceConversationId(
     thinkingOption: parsed.data.thinkingOption,
     settings: parsed.data.settings,
     resolvedPlanRevision: parsed.data.resolvedPlanRevision,
+    pendingAskQuestions: parsed.data.pendingAskQuestions,
   };
 }
 
@@ -188,6 +205,12 @@ function isInbandExecutionErrorPrefix(raw: string): boolean {
     ("Agent execution terminated due to error.".startsWith(trimmed) &&
       trimmed.startsWith("Agent execution terminated"))
   );
+}
+
+interface LiveEmittedItem {
+  type: "assistant_message" | "reasoning" | "tool_call";
+  text?: string;
+  toolName?: string;
 }
 
 interface ActiveTurn {
@@ -215,10 +238,12 @@ interface ActiveTurn {
   activity: ReturnType<typeof Promise.withResolvers<void>>;
   backgroundPhase?: string;
   backgroundAfterStep?: number;
+  backgroundForwardFromStep?: number;
   backgroundProjectedRevision?: string;
   backgroundTaskToolCalls: Map<string, string>;
   claimedBackgroundToolCalls: Set<string>;
   publishedBackgroundItems: Map<string, string>;
+  liveEmittedItems: Map<string, LiveEmittedItem>;
   plan?: PlanProposal;
 }
 
@@ -259,6 +284,9 @@ export class Session {
     string,
     { permissionId: string; questions: AskQuestion[] }
   >();
+  private savedPendingAskQuestions: PersistedAskQuestion[] = [];
+  private replayTrailingAskQuestions: PersistedAskQuestion[] = [];
+  private sawReplayUserMessage = false;
   private readonly toolCalls = new Map<string, AcpToolCallState>();
   private readonly retiredToolCalls = new Set<string>();
   private readonly messages = new Map<string, string>();
@@ -305,6 +333,16 @@ export class Session {
     const saved = parsePersistenceConversationId(options.persistence);
     this.conversationId = saved.conversationId;
     this.resolvedPlanRevision = saved.resolvedPlanRevision;
+    this.savedPendingAskQuestions = saved.pendingAskQuestions
+      ? saved.pendingAskQuestions.map((entry) => ({
+          toolCallId: entry.toolCallId,
+          questions: entry.questions.map((question) => ({
+            question: question.question,
+            options: [...question.options],
+            isMultiSelect: question.isMultiSelect,
+          })),
+        }))
+      : [];
     this.sessionCatalog = options.catalog();
     this.config = {
       ...options.config,
@@ -376,6 +414,7 @@ export class Session {
       const plan = await readPendingPlan(this.conversationId, this.mergedEnv);
       if (plan) this.publishPlanApproval(plan);
     }
+    await this.restorePendingAskQuestions();
 
     if (this.config.persist && this.conversationId) {
       this.emit({
@@ -410,6 +449,7 @@ export class Session {
       !this.hasDaemonTasks &&
       !this.subagents?.running &&
       this.pendingPermissions.size === 0 &&
+      this.askQuestions.size === 0 &&
       this.planApproval === null
     );
   }
@@ -438,6 +478,7 @@ export class Session {
       );
     }
     this.dismissPlanApproval("canceled", true);
+    this.dismissAskQuestions(true);
     const admission = new AbortController();
     this.pendingPrompt = admission;
     let turn: ActiveTurn;
@@ -494,6 +535,7 @@ export class Session {
         backgroundTaskToolCalls: new Map(),
         claimedBackgroundToolCalls: new Set(),
         publishedBackgroundItems: new Map(),
+        liveEmittedItems: new Map(),
       };
       this.activeTurn = turn;
       logDiagnostic("turn.started", {
@@ -663,6 +705,7 @@ export class Session {
               this.flushDeferredAssistantItems(turn);
               this.closeOpenCompactionMarker(turn);
               this.ensurePromptEcho(turn);
+              this.settlePendingAskQuestionTools();
               await this.waitForBackgroundTurn(turn);
               await this.waitForTurnTools(turn);
               await this.waitForSubagents(turn);
@@ -854,6 +897,100 @@ export class Session {
       this.hasDaemonTasks ||= snapshot.tasks.some(
         (task) => task.daemon && !task.completed,
       );
+      let initialTimelineItems: TranscriptTimelineItem[] | undefined;
+      if (turn.backgroundForwardFromStep === undefined) {
+        initialTimelineItems = await readTranscriptTimeline(
+          this.conversationId,
+          this.mergedEnv,
+          true,
+        );
+        if (this.activeTurn !== turn || turn.canceled) return true;
+        const highWater = computeLiveAcpHighWaterStep(
+          initialTimelineItems,
+          snapshot.userStep ?? 0,
+          [...turn.liveEmittedItems.values()],
+        );
+        turn.backgroundForwardFromStep =
+          highWater !== undefined ? highWater + 1 : (snapshot.userStep ?? 0);
+      }
+      this.bindBackgroundTaskToolCalls(turn, snapshot.tasks);
+      for (const task of snapshot.tasks) {
+        if (task.kind === "subagent" || (!task.completed && !task.daemon))
+          continue;
+        const id = turn.backgroundTaskToolCalls.get(task.id);
+        if (!id) continue;
+        const state = this.toolCalls.get(id);
+        if (!state) continue;
+        const next = {
+          ...state,
+          status:
+            task.exitCode !== undefined && task.exitCode !== 0
+              ? ("failed" as const)
+              : ("completed" as const),
+          rawOutput: task.output,
+        };
+        const item = acpToolToTimelineItem(next, this.mcpServerNames());
+        if (item.detail.type === "shell")
+          item.detail = { ...item.detail, exitCode: task.exitCode };
+        const fingerprint = JSON.stringify(item);
+        if (published.get("acp:" + id) !== fingerprint) {
+          published.set("acp:" + id, fingerprint);
+          this.toolCalls.set(id, next);
+          this.emitItem(item);
+        }
+      }
+      const forwardFromStep =
+        snapshot.continuationStep !== undefined
+          ? Math.max(
+              snapshot.continuationStep,
+              turn.backgroundForwardFromStep ?? 0,
+            )
+          : undefined;
+      const shouldInspectContinuation =
+        forwardFromStep !== undefined &&
+        snapshot.continuationRevision !== turn.backgroundProjectedRevision;
+      let continuationItems: TranscriptTimelineItem[] | undefined;
+      const pendingForwardItems: Array<{
+        item: TranscriptTimelineItem;
+        stepIndex: number;
+        fingerprint: string;
+      }> = [];
+      if (shouldInspectContinuation) {
+        continuationItems =
+          initialTimelineItems ??
+          (await readTranscriptTimeline(
+            this.conversationId,
+            this.mergedEnv,
+            true,
+          ));
+        if (this.activeTurn !== turn || turn.canceled) return true;
+        for (const item of continuationItems) {
+          const step = /^history:(\d+):/.exec(item.id);
+          const stepIndex = step ? Number(step[1]) : Number.NaN;
+          if (!step || stepIndex < forwardFromStep) continue;
+          if (
+            item.type === "compaction" &&
+            turn.emittedCompactionSteps.has(stepIndex)
+          )
+            continue;
+          const fingerprint = JSON.stringify(item);
+          if (published.get(item.id) === fingerprint) continue;
+          pendingForwardItems.push({ item, stepIndex, fingerprint });
+        }
+      }
+      // If all background tasks and continuation steps already finished and streamed
+      // over live ACP before end_turn, skip duplicate transcript forwarding and notices.
+      if (
+        !turn.backgroundPhase &&
+        snapshot.settled &&
+        !snapshot.failure &&
+        pendingForwardItems.length === 0
+      ) {
+        if (shouldInspectContinuation) {
+          turn.backgroundProjectedRevision = snapshot.continuationRevision;
+        }
+        return true;
+      }
       const running = snapshot.tasks.filter(
         (task) => !task.daemon && !task.completed,
       ).length;
@@ -900,57 +1037,12 @@ export class Session {
           },
         });
       }
-      this.bindBackgroundTaskToolCalls(turn, snapshot.tasks);
-      for (const task of snapshot.tasks) {
-        if (task.kind === "subagent" || (!task.completed && !task.daemon))
-          continue;
-        const id = turn.backgroundTaskToolCalls.get(task.id);
-        if (!id) continue;
-        const state = this.toolCalls.get(id);
-        if (!state) continue;
-        const next = {
-          ...state,
-          status:
-            task.exitCode !== undefined && task.exitCode !== 0
-              ? ("failed" as const)
-              : ("completed" as const),
-          rawOutput: task.output,
-        };
-        const item = acpToolToTimelineItem(next, this.mcpServerNames());
-        if (item.detail.type === "shell")
-          item.detail = { ...item.detail, exitCode: task.exitCode };
-        const fingerprint = JSON.stringify(item);
-        if (published.get("acp:" + id) !== fingerprint) {
-          published.set("acp:" + id, fingerprint);
-          this.toolCalls.set(id, next);
-          this.emitItem(item);
-        }
-      }
       // ACP can go silent after its foreground response while AGY continues.
       // Send new and changed transcript items immediately, not only at final settlement.
-      if (
-        snapshot.continuationStep !== undefined &&
-        snapshot.continuationRevision !== turn.backgroundProjectedRevision
-      ) {
-        const items = await readTranscriptTimeline(
-          this.conversationId,
-          this.mergedEnv,
-          true,
-        );
-        if (this.activeTurn !== turn || turn.canceled) return true;
+      if (shouldInspectContinuation) {
         turn.backgroundProjectedRevision = snapshot.continuationRevision;
         let updated = 0;
-        for (const item of items) {
-          const step = /^history:(\d+):/.exec(item.id);
-          const stepIndex = step ? Number(step[1]) : Number.NaN;
-          if (!step || stepIndex < snapshot.continuationStep) continue;
-          if (
-            item.type === "compaction" &&
-            turn.emittedCompactionSteps.has(stepIndex)
-          )
-            continue;
-          const fingerprint = JSON.stringify(item);
-          if (published.get(item.id) === fingerprint) continue;
+        for (const { item, stepIndex, fingerprint } of pendingForwardItems) {
           published.set(item.id, fingerprint);
           if (item.type === "compaction" && item.status === "completed")
             turn.emittedCompactionSteps.add(stepIndex);
@@ -1153,7 +1245,9 @@ export class Session {
 
   private hasRunningTools(): boolean {
     return [...this.toolCalls.values()].some(
-      (tool) => tool.status === "pending" || tool.status === "in_progress",
+      (tool) =>
+        (tool.status === "pending" || tool.status === "in_progress") &&
+        !this.askQuestions.has(tool.toolCallId),
     );
   }
 
@@ -1357,6 +1451,8 @@ export class Session {
       });
       const text = askAnswerText(response, question.questions);
       if (!text) return;
+      this.removeSavedAskQuestion(toolCallId);
+      this.publishPersistence();
       const turn = this.activeTurn;
       void (turn ? turn.completion : Promise.resolve())
         .then(() => {
@@ -1523,6 +1619,7 @@ export class Session {
     if (scope !== "conversation")
       await this.rewindTracker.assertFileCheckpoint(token);
     this.dismissPlanApproval();
+    this.dismissAskQuestions(true);
     this.restarting = true;
     this.subagents?.finish("canceled");
     this.subagents = null;
@@ -1748,6 +1845,8 @@ export class Session {
             (step) => step.status === "completed",
           );
           this.bufferedReplayItems.length = 0;
+          this.replayTrailingAskQuestions = [];
+          this.sawReplayUserMessage = false;
         }
         this.replayMode = historyMode;
         try {
@@ -2238,12 +2337,19 @@ export class Session {
         this.classifyAttemptTool(this.activeTurn, merged);
       }
       this.toolCalls.set(merged.toolCallId, merged);
-      if (
-        merged.name === "ask_question" &&
-        this.replayMode === "none" &&
-        this.activeTurn
-      )
-        this.openAskQuestion(merged);
+      if (merged.name === "ask_question") {
+        if (this.replayMode === "none" && this.activeTurn) {
+          this.openAskQuestion(merged);
+        } else if (this.replayMode === "replay") {
+          const questions = parseAskQuestions(merged.rawInput);
+          if (questions.length) {
+            this.upsertReplayTrailingAskQuestion({
+              toolCallId: merged.toolCallId,
+              questions,
+            });
+          }
+        }
+      }
       if (this.activeTurn && this.config.mode === "plan" && this.conversationId)
         this.activeTurn.plan =
           planFromTool(merged, this.conversationId, this.mergedEnv) ??
@@ -2378,6 +2484,8 @@ export class Session {
     }
     for (const item of items) {
       if (item.type === "user_message") {
+        this.replayTrailingAskQuestions = [];
+        this.sawReplayUserMessage = true;
         const turnIndex = this.replayUserTurnCount++;
         item.revertToken = await this.rewindTracker.createReplayToken(
           this.conversationId,
@@ -2397,6 +2505,8 @@ export class Session {
     this.fallbackChunkIds.delete("user_message_chunk");
     const text = this.messages.get(id);
     if (!text || !this.conversationId) return;
+    this.replayTrailingAskQuestions = [];
+    this.sawReplayUserMessage = true;
     const turnIndex = this.replayUserTurnCount++;
     const revertToken = await this.rewindTracker.createReplayToken(
       this.conversationId,
@@ -2682,8 +2792,19 @@ export class Session {
     if (this.askQuestions.has(tool.toolCallId)) return;
     const questions = parseAskQuestions(tool.rawInput);
     if (!questions.length) return;
-    const permissionId = "ask:" + tool.toolCallId;
-    this.askQuestions.set(tool.toolCallId, { permissionId, questions });
+    this.openAskQuestionEntry(tool.toolCallId, questions, true);
+  }
+
+  private openAskQuestionEntry(
+    toolCallId: string,
+    questions: AskQuestion[],
+    persist: boolean,
+  ): void {
+    if (this.askQuestions.has(toolCallId) || !questions.length) return;
+    const permissionId = "ask:" + toolCallId;
+    this.askQuestions.set(toolCallId, { permissionId, questions });
+    this.upsertSavedAskQuestion({ toolCallId, questions });
+    if (persist) this.publishPersistence();
     this.emit({
       type: "session.permission",
       sessionId: this.options.id,
@@ -2699,10 +2820,101 @@ export class Session {
               questions.length === 1 ? "Response" : `Question ${index + 1}`,
             options: question.options.map((label) => ({ label })),
             multiSelect: question.isMultiSelect,
+            allowOther: true,
+            isOther: true,
           })),
         },
       },
     });
+  }
+
+  private dismissAskQuestions(clearPersisted: boolean): void {
+    const hadOpen = this.askQuestions.size > 0;
+    for (const { permissionId } of this.askQuestions.values()) {
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
+      });
+    }
+    this.askQuestions.clear();
+    if (
+      clearPersisted &&
+      (this.savedPendingAskQuestions.length > 0 || hadOpen)
+    ) {
+      this.savedPendingAskQuestions = [];
+      this.publishPersistence();
+    }
+  }
+
+  private settlePendingAskQuestionTools(): void {
+    for (const toolCallId of this.askQuestions.keys()) {
+      const tool = this.toolCalls.get(toolCallId);
+      if (
+        !tool ||
+        (tool.status !== "pending" && tool.status !== "in_progress")
+      ) {
+        continue;
+      }
+      const settled: AcpToolCallState = { ...tool, status: "completed" };
+      this.toolCalls.set(toolCallId, settled);
+      this.emitItem(acpToolToTimelineItem(settled, this.mcpServerNames()));
+    }
+  }
+
+  private upsertSavedAskQuestion(entry: PersistedAskQuestion): void {
+    const idx = this.savedPendingAskQuestions.findIndex(
+      (item) => item.toolCallId === entry.toolCallId,
+    );
+    if (idx !== -1) this.savedPendingAskQuestions[idx] = entry;
+    else this.savedPendingAskQuestions.push(entry);
+  }
+
+  private removeSavedAskQuestion(toolCallId: string): void {
+    this.savedPendingAskQuestions = this.savedPendingAskQuestions.filter(
+      (item) => item.toolCallId !== toolCallId,
+    );
+  }
+
+  private upsertReplayTrailingAskQuestion(entry: PersistedAskQuestion): void {
+    const idx = this.replayTrailingAskQuestions.findIndex(
+      (item) => item.toolCallId === entry.toolCallId,
+    );
+    if (idx !== -1) this.replayTrailingAskQuestions[idx] = entry;
+    else this.replayTrailingAskQuestions.push(entry);
+  }
+
+  private async restorePendingAskQuestions(): Promise<void> {
+    if (!this.conversationId) return;
+    let restored: PersistedAskQuestion[] = [];
+    const transcript = await readPendingAskQuestionsFromTranscript(
+      this.conversationId,
+      this.mergedEnv,
+    ).catch(() => ({
+      hasTranscript: false,
+      pending: [] as PersistedAskQuestion[],
+    }));
+    if (transcript.hasTranscript) {
+      restored = transcript.pending;
+    } else if (
+      this.options.history === "replay" &&
+      (this.replayTrailingAskQuestions.length > 0 || this.sawReplayUserMessage)
+    ) {
+      restored = this.replayTrailingAskQuestions;
+    } else {
+      restored = this.savedPendingAskQuestions;
+    }
+    this.savedPendingAskQuestions = restored.map((entry) => ({
+      toolCallId: entry.toolCallId,
+      questions: entry.questions.map((question) => ({
+        question: question.question,
+        options: [...question.options],
+        isMultiSelect: question.isMultiSelect,
+      })),
+    }));
+    for (const entry of this.savedPendingAskQuestions) {
+      this.openAskQuestionEntry(entry.toolCallId, entry.questions, false);
+    }
   }
 
   private resolveChunkId(kind: string, messageId?: string): string {
@@ -2787,6 +2999,9 @@ export class Session {
         ...(this.resolvedPlanRevision
           ? { resolvedPlanRevision: this.resolvedPlanRevision }
           : {}),
+        ...(this.savedPendingAskQuestions.length > 0
+          ? { pendingAskQuestions: this.savedPendingAskQuestions }
+          : {}),
         model: selection.baseModel,
         mode: selection.mode,
         settings: Object.fromEntries(
@@ -2863,6 +3078,24 @@ export class Session {
 
   private emitItem(item: TranscriptTimelineItem): void {
     const { timestamp, ...timelineItem } = item;
+    if (this.activeTurn && !item.id.startsWith("history:")) {
+      if (timelineItem.type === "assistant_message") {
+        this.activeTurn.liveEmittedItems.set(item.id, {
+          type: "assistant_message",
+          text: timelineItem.text.trim(),
+        });
+      } else if (timelineItem.type === "reasoning") {
+        this.activeTurn.liveEmittedItems.set(item.id, {
+          type: "reasoning",
+          text: timelineItem.text.trim(),
+        });
+      } else if (timelineItem.type === "tool_call") {
+        this.activeTurn.liveEmittedItems.set(item.id, {
+          type: "tool_call",
+          toolName: timelineItem.name,
+        });
+      }
+    }
     if (timelineItem.type === "tool_call" && this.activeTurn) {
       const scope = this.turnScope(this.activeTurn);
       timelineItem.id = scope + ":" + timelineItem.id;
@@ -2886,10 +3119,12 @@ export class Session {
     turn.heldErrorChunk = undefined;
     turn.sawInbandError = false;
     turn.deferredAssistantItems.clear();
+    turn.backgroundForwardFromStep = undefined;
     turn.backgroundProjectedRevision = undefined;
     turn.backgroundTaskToolCalls.clear();
     turn.claimedBackgroundToolCalls.clear();
     turn.publishedBackgroundItems.clear();
+    turn.liveEmittedItems.clear();
     turn.plan = undefined;
     this.messages.clear();
     for (const id of this.toolCalls.keys()) this.retiredToolCalls.add(id);
@@ -3174,31 +3409,81 @@ interface AskQuestion {
 
 function parseAskQuestions(raw: JsonValue): AskQuestion[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
-  const list = raw.questions;
+  let list: unknown = raw.questions;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      return [];
+    }
+  }
   if (!Array.isArray(list)) return [];
   const questions: AskQuestion[] = [];
   for (const item of list) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const question = item.question;
-    const options = item.options;
+    const record = item as Record<string, unknown>;
+    const question = record.question;
+    const options = record.options;
     if (
       typeof question !== "string" ||
       !question.trim() ||
       !Array.isArray(options)
     )
       continue;
-    const labels = options.filter(
-      (option): option is string =>
-        typeof option === "string" && option.length > 0,
-    );
-    if (labels.length < 2) continue;
+    const labels: string[] = [];
+    for (const option of options) {
+      if (typeof option === "string" && option.length > 0) {
+        labels.push(option);
+      } else if (
+        option &&
+        typeof option === "object" &&
+        !Array.isArray(option) &&
+        typeof (option as Record<string, unknown>).label === "string" &&
+        ((option as Record<string, unknown>).label as string).length > 0
+      ) {
+        labels.push((option as Record<string, unknown>).label as string);
+      }
+    }
     questions.push({
       question: question.trim(),
       options: labels,
-      isMultiSelect: item.is_multi_select === true,
+      isMultiSelect:
+        record.is_multi_select === true || record.multiSelect === true,
     });
   }
   return questions;
+}
+
+async function readPendingAskQuestionsFromTranscript(
+  conversationId: string,
+  env: Record<string, string>,
+): Promise<{ hasTranscript: boolean; pending: PersistedAskQuestion[] }> {
+  let hasTranscript = false;
+  let pending: PersistedAskQuestion[] = [];
+  let fallbackStep = 0;
+  for await (const record of readConversationRecords(conversationId, env)) {
+    hasTranscript = true;
+    const stepIndex = record.step_index ?? fallbackStep++;
+    if (record.type === "USER_INPUT") {
+      pending = [];
+      continue;
+    }
+    if (record.type === "PLANNER_RESPONSE") {
+      if (record.status === "ERROR" || record.status === "FAILED") continue;
+      const found: PersistedAskQuestion[] = [];
+      for (const [index, call] of (record.tool_calls ?? []).entries()) {
+        if (call.name !== "ask_question") continue;
+        const questions = parseAskQuestions((call.args ?? null) as JsonValue);
+        if (!questions.length) continue;
+        found.push({
+          toolCallId: `history:${stepIndex}:tool:${index}`,
+          questions,
+        });
+      }
+      pending = found;
+    }
+  }
+  return { hasTranscript, pending };
 }
 
 function askAnswerText(
@@ -3213,16 +3498,82 @@ function askAnswerText(
     .map((question, index) => {
       const header =
         questions.length === 1 ? "Response" : `Question ${index + 1}`;
-      const value = answers[header];
-      if (typeof value === "string") return value.trim();
-      if (Array.isArray(value))
-        return value
+      const value =
+        answers[header] ?? answers[question.question] ?? answers[String(index)];
+      let answer = "";
+      if (typeof value === "string") answer = value.trim();
+      else if (Array.isArray(value))
+        answer = value
           .filter((entry): entry is string => typeof entry === "string")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0)
           .join(", ");
-      return "";
+      if (!answer) return "";
+      if (questions.length === 1) return answer;
+      return `${index + 1}. ${question.question}\n${answer}`;
     })
     .filter((part) => part.length > 0);
-  return parts.length ? parts.join("\n") : null;
+  return parts.length ? parts.join("\n\n") : null;
+}
+
+function textsOverlap(transcriptText: string, liveText?: string): boolean {
+  if (!transcriptText || !liveText) return false;
+  if (transcriptText === liveText) return true;
+  const minLen = Math.min(transcriptText.length, liveText.length);
+  return (
+    minLen >= 256 &&
+    (transcriptText.startsWith(liveText) ||
+      liveText.startsWith(transcriptText) ||
+      transcriptText.slice(0, 4096) === liveText.slice(0, 4096))
+  );
+}
+
+function toolNamesMatch(transcriptName: string, liveName?: string): boolean {
+  if (!liveName) return false;
+  if (transcriptName === liveName) return true;
+  const strip = (name: string) =>
+    name.replace(/^mcp_[^_]+_/, "").replace(/^[^.]+\./, "");
+  return strip(transcriptName) === strip(liveName);
+}
+
+function matchesLiveEmittedItem(
+  item: TranscriptTimelineItem,
+  live: LiveEmittedItem,
+): boolean {
+  if (item.type === "assistant_message" && live.type === "assistant_message") {
+    return textsOverlap(item.text.trim(), live.text);
+  }
+  if (item.type === "reasoning" && live.type === "reasoning") {
+    return textsOverlap(item.text.trim(), live.text);
+  }
+  if (item.type === "tool_call" && live.type === "tool_call") {
+    return toolNamesMatch(item.name, live.toolName);
+  }
+  return false;
+}
+
+function computeLiveAcpHighWaterStep(
+  items: readonly TranscriptTimelineItem[],
+  minStep: number,
+  liveItems: readonly LiveEmittedItem[],
+): number | undefined {
+  let liveCursor = 0;
+  let highWater: number | undefined;
+  for (const item of items) {
+    const stepMatch = /^history:(\d+):/.exec(item.id);
+    if (!stepMatch) continue;
+    const stepIndex = Number(stepMatch[1]);
+    if (stepIndex < minStep) continue;
+    if (liveCursor >= liveItems.length) break;
+    for (let probe = liveCursor; probe < liveItems.length; probe++) {
+      if (matchesLiveEmittedItem(item, liveItems[probe]!)) {
+        liveCursor = probe + 1;
+        highWater = stepIndex;
+        break;
+      }
+    }
+  }
+  return highWater;
 }
 
 function isPotentialTerminatedBanner(text: string): boolean {
