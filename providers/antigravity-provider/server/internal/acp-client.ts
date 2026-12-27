@@ -12,6 +12,12 @@ import {
 } from "./diagnostics.js";
 import { stopProcessGroup } from "./process-group.js";
 import { Watch } from "./watch.js";
+import {
+  DEFAULT_STEER_TIMEOUT_MS,
+  WireSteer,
+  type WireSteerInbound,
+  type WireSteerResult,
+} from "./wire-steer.js";
 
 const permissionRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -74,6 +80,7 @@ export interface AcpClientOptions {
   onStall?(turnId: string): void;
   mapIncomingFrame?(frame: Record<string, unknown>): Record<string, unknown>;
   onSessionUpdate?(params: AcpSessionUpdateParams): void | Promise<void>;
+  onWireSteerHandoff?(sessionId: string, wireId: string): void;
   onPermissionRequest?(
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome>;
@@ -91,6 +98,7 @@ export class AcpClient {
   private closePromise: Promise<void> | null = null;
   private updateTail: Promise<void> = Promise.resolve();
   private readonly exited: Promise<void>;
+  private readonly wireSteer: WireSteer;
   public readonly skipPermissions: boolean;
   public readonly watch?: Watch;
   public agentCapabilities: Record<string, unknown> = {};
@@ -100,6 +108,11 @@ export class AcpClient {
     const { launch, cwd, env } = options;
     this.skipPermissions = Boolean(options.skipPermissions);
     this.watch = options.watch;
+    this.wireSteer = new WireSteer((sessionId, fromId, toId, now) =>
+      this.watch
+        ? this.watch.handoffPrompt(sessionId, fromId, toId, now)
+        : true,
+    );
     const acpArgs = this.skipPermissions
       ? [...launch.args, "acp", "--dangerously-skip-permissions"]
       : [...launch.args, "acp"];
@@ -128,12 +141,21 @@ export class AcpClient {
         const now = Date.now();
         if (now - lastTick > interval + 5000 || now < lastTick) {
           watch.resume(now, lastTick);
+          this.wireSteer.resume((at) =>
+            (now < lastTick && at > now) || now - at > 5000 ? now : at,
+          );
           this.rebasePendingTimers(now);
         }
         lastTick = now;
         const result = watch.check(now);
-        if (result.failure) {
-          this.fail(new AntigravityError(result.failure, "WATCH_TIMEOUT"));
+        const steerFailure = this.wireSteer.check(now);
+        if (result.failure || steerFailure) {
+          this.fail(
+            new AntigravityError(
+              result.failure ?? steerFailure!,
+              "WATCH_TIMEOUT",
+            ),
+          );
         } else if (result.stall) {
           this.options.onStall?.(result.stall);
         }
@@ -312,6 +334,45 @@ export class AcpClient {
     await this.write({ jsonrpc: "2.0", method, params });
   }
 
+  canWireSteer(sessionId: string): boolean {
+    if (this.closing || this.failure) return false;
+    if (!this.wireSteer.canSteer(sessionId)) return false;
+    if (this.watch?.replaying(sessionId)) return false;
+    return true;
+  }
+
+  async steerPrompt(
+    sessionId: string,
+    prompt: readonly Record<string, unknown>[],
+    timeoutMs = DEFAULT_STEER_TIMEOUT_MS,
+  ): Promise<WireSteerResult> {
+    if (this.closing || this.failure) {
+      return { ok: false, error: "Antigravity ACP connection is closed." };
+    }
+    const started = this.wireSteer.begin(sessionId, prompt, timeoutMs);
+    if (!started.ok) return started;
+    const timer = setTimeout(() => {
+      const failure = this.wireSteer.check(Date.now());
+      if (failure && !this.closing && !this.failure) {
+        this.fail(new AntigravityError(failure, "WATCH_TIMEOUT"));
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    void this.write(started.frame, { observeWatch: false }).catch(
+      (error: unknown) => {
+        this.wireSteer.failWrite(started.wireId, String(error));
+        if (!this.closing) {
+          this.fail(new AntigravityError(String(error), "TRANSPORT_ERROR"));
+        }
+      },
+    );
+    try {
+      return await started.promise;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async drainUpdates(): Promise<void> {
     await this.updateTail;
     if (this.failure) throw this.failure;
@@ -322,6 +383,7 @@ export class AcpClient {
     this.closing = true;
     if (this.watchTimer) clearInterval(this.watchTimer);
     this.watch?.dispose();
+    this.wireSteer.close("Antigravity ACP closed");
     this.rejectPending(
       new AntigravityError("Antigravity ACP closed", "CLOSED"),
     );
@@ -374,16 +436,23 @@ export class AcpClient {
       );
   }
 
-  private write(frame: Record<string, unknown>): Promise<void> {
+  private write(
+    frame: Record<string, unknown>,
+    options: { observeWatch?: boolean } = {},
+  ): Promise<void> {
     if (this.closing)
       return Promise.reject(
         new AntigravityError("Antigravity ACP closed", "CLOSED"),
       );
-    this.watch?.observe(
-      "out",
-      frame as unknown as AcpStreamMessage,
-      Date.now(),
-    );
+    const observeWatch = options.observeWatch !== false;
+    if (observeWatch) {
+      this.wireSteer.observeOutbound(frame);
+      this.watch?.observe(
+        "out",
+        frame as unknown as AcpStreamMessage,
+        Date.now(),
+      );
+    }
     const seq = this.watch?.activity.writeStart(frame.method, Date.now());
     const params =
       frame.params !== null &&
@@ -427,15 +496,19 @@ export class AcpClient {
         toolCall.rawInput = null;
       }
     }
-    this.watch?.observe(
-      "in",
-      mapped as unknown as AcpStreamMessage,
-      Date.now(),
-    );
+    const now = Date.now();
+    if (this.wireSteer.trackingSteer) {
+      const steerFailure = this.wireSteer.check(now);
+      if (steerFailure) {
+        this.fail(new AntigravityError(steerFailure, "WATCH_TIMEOUT"));
+        return;
+      }
+    }
     const frame = mapped;
     const id = frame.id;
     const method = frame.method;
     if (method && id !== undefined && id !== null) {
+      this.watch?.observe("in", mapped as unknown as AcpStreamMessage, now);
       void this.updateTail
         .then(() => this.handleServerRequest(id, method, frame.params))
         .catch((error: unknown) => {
@@ -447,6 +520,7 @@ export class AcpClient {
       return;
     }
     if (method) {
+      this.watch?.observe("in", mapped as unknown as AcpStreamMessage, now);
       if (method !== "session/update" || !this.options.onSessionUpdate) return;
       const params = sessionUpdateSchema.parse(frame.params);
       this.updateTail = this.updateTail
@@ -459,7 +533,59 @@ export class AcpClient {
         });
       return;
     }
-    if (id === undefined || id === null) return;
+    if (id === undefined || id === null) {
+      this.watch?.observe("in", mapped as unknown as AcpStreamMessage, now);
+      return;
+    }
+    this.applySteerInbound(
+      this.wireSteer.inbound(mapped as unknown as AcpStreamMessage, now),
+      id,
+      frame,
+      now,
+    );
+  }
+
+  private applySteerInbound(
+    step: WireSteerInbound,
+    wireId: string | number,
+    rawFrame: z.infer<typeof frameSchema>,
+    now: number,
+  ): void {
+    if (step.retain) {
+      this.watch?.retainSteer(
+        step.retain.sessionId,
+        step.retain.predecessorId,
+        step.retain.wireId,
+        now,
+      );
+    }
+    if (step.handoff) {
+      const { sessionId, wireId: nextWireId } = step.handoff;
+      this.updateTail = this.updateTail.then(() => {
+        if (!this.closing && !this.failure) {
+          this.options.onWireSteerHandoff?.(sessionId, nextWireId);
+        }
+      });
+    }
+    if (step.watchFrame) {
+      this.watch?.observe("in", step.watchFrame, now);
+    }
+    if (!step.swallow) {
+      const targetId = step.settleCore ? step.settleCore.corePromptId : wireId;
+      const targetFrame = step.settleCore
+        ? (step.settleCore.frame as z.infer<typeof frameSchema>)
+        : rawFrame;
+      this.settlePendingResponse(targetId, targetFrame);
+    }
+    if (step.followUp) {
+      this.applySteerInbound(step.followUp, wireId, rawFrame, now);
+    }
+  }
+
+  private settlePendingResponse(
+    id: string | number,
+    frame: z.infer<typeof frameSchema>,
+  ): void {
     const pending = this.pending.get(id);
     if (!pending) return;
     if (pending.timer) clearTimeout(pending.timer);
@@ -546,6 +672,7 @@ export class AcpClient {
     this.failure = error;
     if (this.watchTimer) clearInterval(this.watchTimer);
     this.watch?.dispose();
+    this.wireSteer.close(error.message);
     if (!this.closing)
       logDiagnostic("acp.transport_failed", { pid: this.child.pid }, error);
     this.rejectPending(error);

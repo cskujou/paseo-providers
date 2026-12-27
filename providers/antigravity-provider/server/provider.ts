@@ -23,7 +23,11 @@ import {
   providerError,
   logDiagnostic,
 } from "./internal/diagnostics.js";
-import { catalogFromModelOutput, fallbackCatalog } from "./internal/catalog.js";
+import {
+  MODE_METADATA_FINGERPRINT,
+  catalogFromModelOutput,
+  fallbackCatalog,
+} from "./internal/catalog.js";
 import {
   createMcpProxy,
   MetaToolCollision,
@@ -62,6 +66,7 @@ interface AntigravitySessionSummary extends ProviderSessionSummary {
 }
 
 type ExtendedProviderRegistration = ProviderRegistration & {
+  catalogRefresh?: "background" | "on_demand";
   docsUrl?: string;
   installation?: {
     installUrl?: string;
@@ -177,6 +182,7 @@ const capabilities = [
   "prompt.message",
   "prompt.command",
   "prompt.image",
+  "prompt.steer",
   "session.can_stop_runtime",
   "session.configure",
   "session.list",
@@ -199,6 +205,7 @@ export function createAntigravityProvider(
       "Google Antigravity agent powered by ACP (Modes, Thinking Levels, Interactive Permissions, Rewind & Quota)",
     icon: "icon.svg",
     command: ["agy"],
+    catalogRefresh: "on_demand",
     docsUrl:
       "https://paseo.sh/docs/supported-providers/antigravity#troubleshooting",
     installation: {
@@ -212,14 +219,20 @@ export function createAntigravityProvider(
       },
     },
     async getCatalogCacheKey({ launch }) {
-      if (!launch) return "agy-acp-v2";
+      if (!launch) return `agy-acp-v2:${MODE_METADATA_FINGERPRINT}`;
       usage?.remember(launch);
       const environment = Object.entries(launch.env).sort(([left], [right]) =>
         left.localeCompare(right),
       );
       return createHash("sha256")
         .update(
-          JSON.stringify([launch.command, launch.args, environment, "acp-v3"]),
+          JSON.stringify([
+            launch.command,
+            launch.args,
+            environment,
+            "acp-v3",
+            MODE_METADATA_FINGERPRINT,
+          ]),
         )
         .digest("hex");
     },
@@ -388,6 +401,7 @@ type ProxyStart =
   | { proxy: McpProxy; note?: undefined; upstreamOwnsNames?: undefined }
   | { proxy?: undefined; note: string; upstreamOwnsNames?: true };
 interface RequestState {
+  type?: ProviderInput["type"];
   sessionId?: string;
   open?: "plain" | "proxied";
   proxy?: McpProxy;
@@ -819,14 +833,12 @@ async function createConnection(
         : undefined;
     const target = mcpProxyTarget(input);
     if (input.type === "session.open") {
-      const opens = [...requests.values()].filter(
-        (r) => r.open && r.sessionId === input.sessionId,
+      const pendingLifecycle = [...requests.values()].some(
+        (r) =>
+          r.sessionId === input.sessionId &&
+          (r.type === "session.open" || r.type === "session.close"),
       );
-      if (
-        sessions.has(input.sessionId) ||
-        opens.some((r) => r.open === "proxied") ||
-        (target && opens.length > 0)
-      ) {
+      if (sessions.has(input.sessionId) || pendingLifecycle) {
         return Promise.reject(
           new AntigravityError(
             "Antigravity session is already open",
@@ -856,6 +868,7 @@ async function createConnection(
     }
     if (!automatic) recovery.userInput(input);
     const reservation: RequestState = {
+      type: input.type,
       sessionId: "sessionId" in input ? input.sessionId : undefined,
       ...(input.type === "session.open"
         ? { open: target ? ("proxied" as const) : ("plain" as const) }

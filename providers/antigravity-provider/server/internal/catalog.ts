@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type {
   ProviderCatalog,
@@ -6,6 +7,47 @@ import type {
   ProviderSessionConfig,
   ProviderThinkingOption,
 } from "@getpaseo/plugin/server/provider";
+
+type ModeMetadata = {
+  permissionTier: "safe" | "moderate" | "dangerous";
+  icon: string;
+  isUnattended?: boolean;
+  colorTier?: ProviderMode["colorTier"];
+};
+
+export type DecoratedProviderMode = ProviderMode & Partial<ModeMetadata>;
+
+const NATIVE_MODE_METADATA = new Map<string, ModeMetadata>([
+  ["default", { permissionTier: "safe", icon: "Shield" }],
+  ["plan", { permissionTier: "safe", icon: "ShieldEllipsis" }],
+  ["accept-edits", { permissionTier: "moderate", icon: "ShieldPlus" }],
+  [
+    "auto",
+    { permissionTier: "dangerous", isUnattended: false, icon: "ShieldAlert" },
+  ],
+  [
+    "full-access",
+    {
+      permissionTier: "dangerous",
+      colorTier: "dangerous",
+      icon: "ShieldOff",
+    },
+  ],
+]);
+
+export const MODE_METADATA_FINGERPRINT = createHash("sha256")
+  .update(JSON.stringify([...NATIVE_MODE_METADATA.entries()]))
+  .digest("hex")
+  .slice(0, 12);
+
+export function decorateModes(
+  modes: readonly ProviderMode[],
+): DecoratedProviderMode[] {
+  return modes.map((mode) => {
+    const metadata = NATIVE_MODE_METADATA.get(mode.id);
+    return metadata ? { ...mode, ...metadata } : mode;
+  });
+}
 
 export const THINKING_OPTIONS: ProviderThinkingOption[] = [
   { id: "low", label: "Low" },
@@ -50,13 +92,16 @@ export const DEFAULT_MODELS: ProviderModel[] = [
     thinkingOptions: [],
   },
 ];
-export const FULL_ACCESS_MODE: ProviderMode = {
+export const FULL_ACCESS_MODE: DecoratedProviderMode = {
   id: "full-access",
   label: "Full access",
   description:
     "Approve tool permissions without asking; chooser questions still require a selection.",
+  permissionTier: "dangerous",
+  colorTier: "dangerous",
+  icon: "ShieldOff",
 };
-export const DEFAULT_MODES: ProviderMode[] = [
+export const DEFAULT_MODES: DecoratedProviderMode[] = decorateModes([
   {
     id: "auto",
     label: "Auto",
@@ -74,7 +119,7 @@ export const DEFAULT_MODES: ProviderMode[] = [
   },
   { id: "plan", label: "Plan", description: "Plan before executing a task." },
   FULL_ACCESS_MODE,
-];
+]);
 const choiceSchema = z.object({
   value: z.string(),
   name: z.string(),
@@ -202,6 +247,7 @@ export function catalogFromResponse(
     !modes.some((entry) => entry.id === "full-access")
   )
     modes = [...modes, FULL_ACCESS_MODE];
+  modes = decorateModes(modes);
   return {
     models,
     modes,

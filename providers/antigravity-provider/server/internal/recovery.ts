@@ -117,6 +117,9 @@ export class Recovery {
   userInput(input: ProviderInput) {
     if (!("sessionId" in input)) return;
     if (input.type === "session.prompt") {
+      // Preserve the active turn's recovery chain across a rejected steer; an
+      // accepted steer invalidates recovery when session.prompt_result arrives.
+      if (input.prompt.delivery === "steer") return;
       this.invalidate(input.sessionId);
       this.chains.set(input.sessionId, {
         messageId: input.prompt.clientMessageId,
@@ -381,16 +384,15 @@ export class Recovery {
       this.promptRequests.get(event.clientMessageId) === sessionId;
     if (internalPrompt && event.type === "session.prompt_result")
       this.promptRequests.delete(event.clientMessageId);
-    if (
-      event.type === "session.prompt_result" &&
-      chain?.messageId === event.clientMessageId
-    ) {
-      if (event.result.type === "turn") chain.turnId = event.result.turnId;
-      else if (event.result.type === "steer") {
-        // Deferred SDK turns have a process-retiring interrupt path; stay protected.
+    if (event.type === "session.prompt_result") {
+      if (event.result.type === "steer") {
+        // Steered turns stay protected from automatic SSE stall interrupts.
         this.invalidate(sessionId);
-      } else if (chain.attempts > 0) this.abort(sessionId, chain);
-      else this.invalidate(sessionId);
+      } else if (chain?.messageId === event.clientMessageId) {
+        if (event.result.type === "turn") chain.turnId = event.result.turnId;
+        else if (chain.attempts > 0) this.abort(sessionId, chain);
+        else this.invalidate(sessionId);
+      }
     }
     // provider.ts has already called forgetReplacement; binding above must run
     // before hiding the receipt, otherwise the started turn would lose its owner.

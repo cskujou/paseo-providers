@@ -75,6 +75,7 @@ import {
   acpToolToTimelineItem,
   buildToolDetail,
   extractModifiedFilePaths,
+  mapUpdateStepsTodo,
   mergeAcpToolCall,
   resolveDisplayToolName,
   type AcpToolCallState,
@@ -100,6 +101,20 @@ const TERMINATED_ERROR_TEXT = "Agent execution terminated due to error.";
 const MAX_PROMPT_EXECUTION_RETRIES = 2;
 const INBAND_EXECUTION_ERROR_RE =
   /^(?:⚠\s*)?Agent execution terminated due to error\.?$/u;
+// agy 1.5.17+ can report internal executor failures as assistant text and still end with end_turn.
+const TRAILING_EXECUTOR_ERROR_RE =
+  /\n⚠ ((?:agent executor error|failed to construct executor): [^\r\n]+)\n$/u;
+const STANDALONE_EXECUTOR_ERROR_RE =
+  /^(?:⚠\ufe0f?\s*)?((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/u;
+// agy >= 1.5.21 relays subagent/workflow worker approval-gated tool calls onto the parent
+// session as `<child-session-uuid>:<call-id>` and omits them from session/load.
+const RELAYED_SUBAGENT_TOOL_CALL_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+const REVIEW_LINE_MARKERS: Record<string, string> = {
+  add: "+",
+  remove: "-",
+  context: " ",
+};
 const DEFAULT_AUTO_RETRY_MAX = 3;
 const DEFAULT_AUTO_RETRY_DELAY_MS = 600;
 const TRANSIENT_CONTINUE_PROMPT = "继续";
@@ -213,10 +228,21 @@ interface LiveEmittedItem {
   toolName?: string;
 }
 
+interface QueuedSteer {
+  clientMessageId: string;
+  acpPrompt: Record<string, unknown>[];
+  displayText: string;
+  manualCompact: boolean;
+}
+
 interface ActiveTurn {
   id: string;
   attempt: number;
   awaitingPromptResponse: boolean;
+  steered: boolean;
+  canceledAfterPromptResponse: boolean;
+  queuedSteers: QueuedSteer[];
+  lastAssistantMessage?: string;
   hasUnrevertableTool: boolean;
   hasFileModification: boolean;
   deferredAssistantItems: Map<string, ProviderTimelineItem>;
@@ -465,16 +491,14 @@ export class Session {
         "Antigravity session is rewinding",
         "SESSION_BUSY",
       );
+    if (prompt.delivery === "steer") {
+      await this.steer(prompt);
+      return;
+    }
     if (this.activeTurn || this.pendingPrompt) {
       throw new AntigravityError(
         "Antigravity already has an active turn",
         "TURN_ACTIVE",
-      );
-    }
-    if (prompt.delivery === "steer") {
-      throw new AntigravityError(
-        "Antigravity ACP has no acknowledged steer operation",
-        "STEER_UNSUPPORTED",
       );
     }
     this.dismissPlanApproval("canceled", true);
@@ -491,7 +515,7 @@ export class Session {
           "NO_CONVERSATION",
         );
       const { acpPrompt, displayText } = this.encodePrompt(prompt);
-      const manualCompact =
+      let manualCompact =
         (prompt.input.type === "command" && prompt.input.name === "compact") ||
         /^\/compact(?:\s|$)/i.test(displayText.trim());
       const previousBackground = await readBackgroundTurn(
@@ -516,6 +540,10 @@ export class Session {
         id: randomUUID(),
         attempt: 0,
         awaitingPromptResponse: false,
+        steered: false,
+        canceledAfterPromptResponse: false,
+        queuedSteers: [],
+        lastAssistantMessage: undefined,
         hasUnrevertableTool: false,
         hasFileModification: false,
         deferredAssistantItems: new Map(),
@@ -646,6 +674,7 @@ export class Session {
                   turn.sawInbandError = false;
                   const canRetry =
                     !turn.canceled &&
+                    !turn.steered &&
                     !this.closed &&
                     this.toolCalls.size === 0 &&
                     this.messages.size === 0 &&
@@ -709,6 +738,19 @@ export class Session {
               await this.waitForBackgroundTurn(turn);
               await this.waitForTurnTools(turn);
               await this.waitForSubagents(turn);
+              if (this.activeTurn !== turn) return;
+              if (!turn.canceled && turn.queuedSteers.length > 0) {
+                const nextSteer = turn.queuedSteers.shift()!;
+                this.prepareDeferredSteerPrompt(turn, nextSteer);
+                promptBlocks = nextSteer.acpPrompt;
+                manualCompact = nextSteer.manualCompact;
+                transcriptBefore = await statTranscriptOffset(
+                  this.conversationId,
+                  this.mergedEnv,
+                );
+                if (this.activeTurn !== turn) return;
+                continue;
+              }
             } else {
               this.closeOpenCompactionMarker(turn);
             }
@@ -787,7 +829,12 @@ export class Session {
         }
         if (this.activeTurn !== turn) return;
         if (turn.canceled || canceled) {
-          await this.stopCanceledClient(client);
+          // Only terminate the ACP process group when canceling after session/prompt
+          // already returned (deferred background/tool/subagent wait) or if the client
+          // is no longer healthy; clean in-flight session/cancel keeps the process warm.
+          if (turn.canceledAfterPromptResponse || this.client !== client) {
+            await this.stopCanceledClient(client);
+          }
           if (this.activeTurn !== turn) return;
           this.finishRunningTools("canceled");
         }
@@ -876,6 +923,146 @@ export class Session {
     }
   }
 
+  private async steer(prompt: ProviderPrompt): Promise<void> {
+    const turn = this.activeTurn;
+    const client = this.client;
+    if (!turn || turn.canceled || !client || !this.conversationId) {
+      throw new AntigravityError(
+        "Antigravity has no active turn to steer",
+        "STEER_UNAVAILABLE",
+      );
+    }
+    if (
+      (prompt as { clearPendingPermissions?: boolean }).clearPendingPermissions
+    ) {
+      this.cancelPendingPermissions();
+    }
+    if (turn.awaitingPromptResponse && this.pendingPermissions.size > 0) {
+      throw new AntigravityError(
+        "Antigravity cannot steer while waiting for a permission response",
+        "STEER_BLOCKED",
+      );
+    }
+    const { acpPrompt, displayText } = this.encodePrompt(prompt);
+    const manualCompact =
+      (prompt.input.type === "command" && prompt.input.name === "compact") ||
+      /^\/compact(?:\s|$)/i.test(displayText.trim());
+    this.dismissPlanApproval("canceled", true);
+    this.dismissAskQuestions(true);
+
+    if (turn.awaitingPromptResponse) {
+      if (!client.canWireSteer(this.conversationId)) {
+        throw new AntigravityError(
+          "Antigravity cannot wire-steer the active prompt right now",
+          "STEER_UNAVAILABLE",
+        );
+      }
+      const result = await client.steerPrompt(this.conversationId, acpPrompt);
+      if (!result.ok) {
+        throw new AntigravityError(result.error, "STEER_FAILED");
+      }
+      if (
+        this.closed ||
+        this.activeTurn !== turn ||
+        turn.canceled ||
+        this.client !== client
+      ) {
+        throw new AntigravityError(
+          "Antigravity turn ended before wire steer completed",
+          "STEER_UNAVAILABLE",
+        );
+      }
+      turn.steered = true;
+      turn.clientMessageId = prompt.clientMessageId;
+      turn.promptText = displayText;
+      turn.userEchoed = true;
+      turn.userEchoText = "";
+      turn.heldErrorChunk = undefined;
+      turn.sawInbandError = false;
+      turn.lastAssistantMessage = undefined;
+      turn.deferredAssistantItems.clear();
+      this.fallbackChunkIds.clear();
+      logDiagnostic("turn.wire_steered", {
+        sessionId: this.options.id,
+        conversationId: this.conversationId,
+        turnId: turn.id,
+        wireId: result.wireId,
+      });
+      this.emitSteerAccepted(turn, prompt.clientMessageId, displayText);
+      return;
+    }
+
+    // Foreground session/prompt already returned (deferred background/tool/subagent wait).
+    // Queue the follow-up prompt inside the active turn without session/cancel or closing ACP.
+    turn.queuedSteers.push({
+      clientMessageId: prompt.clientMessageId,
+      acpPrompt,
+      displayText,
+      manualCompact,
+    });
+    logDiagnostic("turn.deferred_steered", {
+      sessionId: this.options.id,
+      conversationId: this.conversationId,
+      turnId: turn.id,
+      backgroundPhase: turn.backgroundPhase,
+    });
+    this.emitSteerAccepted(turn, prompt.clientMessageId, displayText);
+    turn.activity.resolve();
+  }
+
+  private emitSteerAccepted(
+    turn: ActiveTurn,
+    clientMessageId: string,
+    displayText: string,
+  ): void {
+    if (displayText) {
+      this.emitItem({
+        type: "user_message",
+        id: clientMessageId,
+        messageId: clientMessageId,
+        clientMessageId,
+        text: displayText,
+      });
+    }
+    this.emit({
+      type: "session.prompt_result",
+      sessionId: this.options.id,
+      clientMessageId,
+      result: { type: "steer", turnId: turn.id },
+    });
+  }
+
+  private prepareDeferredSteerPrompt(
+    turn: ActiveTurn,
+    steer: QueuedSteer,
+  ): void {
+    if (turn.backgroundPhase) {
+      this.emit({
+        type: "session.notice",
+        sessionId: this.options.id,
+        notice: {
+          id: "background:" + turn.id,
+          severity: "info",
+          title: "Continuing with follow-up prompt while background work runs",
+          dismissed: true,
+        },
+      });
+      turn.backgroundPhase = undefined;
+    }
+    turn.steered = true;
+    turn.clientMessageId = steer.clientMessageId;
+    turn.promptText = steer.displayText;
+    turn.userEchoed = true;
+    turn.userEchoText = "";
+    turn.heldErrorChunk = undefined;
+    turn.sawInbandError = false;
+    turn.lastAssistantMessage = undefined;
+    turn.deferredAssistantItems.clear();
+    turn.backgroundForwardFromStep = undefined;
+    turn.backgroundProjectedRevision = undefined;
+    this.fallbackChunkIds.clear();
+  }
+
   private async waitForBackgroundTurn(turn: ActiveTurn): Promise<boolean> {
     if (!this.conversationId) return false;
     let snapshot = await readBackgroundTurn(
@@ -893,7 +1080,11 @@ export class Session {
     let observation: string | undefined;
     let transcriptAvailable = true;
     const noticeId = "background:" + turn.id;
-    while (this.activeTurn === turn && !turn.canceled) {
+    while (
+      this.activeTurn === turn &&
+      !turn.canceled &&
+      turn.queuedSteers.length === 0
+    ) {
       this.hasDaemonTasks ||= snapshot.tasks.some(
         (task) => task.daemon && !task.completed,
       );
@@ -904,7 +1095,12 @@ export class Session {
           this.mergedEnv,
           true,
         );
-        if (this.activeTurn !== turn || turn.canceled) return true;
+        if (
+          this.activeTurn !== turn ||
+          turn.canceled ||
+          turn.queuedSteers.length > 0
+        )
+          return true;
         const highWater = computeLiveAcpHighWaterStep(
           initialTimelineItems,
           snapshot.userStep ?? 0,
@@ -963,7 +1159,12 @@ export class Session {
             this.mergedEnv,
             true,
           ));
-        if (this.activeTurn !== turn || turn.canceled) return true;
+        if (
+          this.activeTurn !== turn ||
+          turn.canceled ||
+          turn.queuedSteers.length > 0
+        )
+          return true;
         for (const item of continuationItems) {
           const step = /^history:(\d+):/.exec(item.id);
           const stepIndex = step ? Number(step[1]) : Number.NaN;
@@ -1092,13 +1293,23 @@ export class Session {
         return true;
       }
       await Promise.race([delay(250), turn.activity.promise]);
-      if (this.activeTurn !== turn || turn.canceled) return true;
+      if (
+        this.activeTurn !== turn ||
+        turn.canceled ||
+        turn.queuedSteers.length > 0
+      )
+        return true;
       turn.activity = Promise.withResolvers<void>();
       const updated = await readBackgroundTurn(
         this.conversationId,
         this.mergedEnv,
       );
-      if (this.activeTurn !== turn || turn.canceled) return true;
+      if (
+        this.activeTurn !== turn ||
+        turn.canceled ||
+        turn.queuedSteers.length > 0
+      )
+        return true;
       if (updated) {
         snapshot = updated;
         if (!transcriptAvailable)
@@ -1222,9 +1433,19 @@ export class Session {
   private async waitForSubagents(turn: ActiveTurn): Promise<void> {
     const tracker = this.subagentTracker();
     await tracker.refresh();
-    while (this.activeTurn === turn && !turn.canceled && tracker.running) {
+    while (
+      this.activeTurn === turn &&
+      !turn.canceled &&
+      turn.queuedSteers.length === 0 &&
+      tracker.running
+    ) {
       await Promise.race([delay(250), turn.activity.promise]);
-      if (this.activeTurn !== turn || turn.canceled) return;
+      if (
+        this.activeTurn !== turn ||
+        turn.canceled ||
+        turn.queuedSteers.length > 0
+      )
+        return;
       turn.activity = Promise.withResolvers<void>();
       await tracker.refresh();
     }
@@ -1234,20 +1455,53 @@ export class Session {
     while (
       this.activeTurn === turn &&
       !turn.canceled &&
+      turn.queuedSteers.length === 0 &&
       this.hasRunningTools()
     ) {
       turn.activity = Promise.withResolvers<void>();
       await Promise.race([delay(250), turn.activity.promise]);
-      if (this.activeTurn === turn && !turn.canceled)
+      if (
+        this.activeTurn === turn &&
+        !turn.canceled &&
+        turn.queuedSteers.length === 0
+      )
         await this.waitForBackgroundTurn(turn);
     }
+  }
+
+  private isNonBlockingRunningTool(tool: AcpToolCallState): boolean {
+    if (this.askQuestions.has(tool.toolCallId)) return true;
+    const input =
+      tool.rawInput &&
+      typeof tool.rawInput === "object" &&
+      !Array.isArray(tool.rawInput)
+        ? tool.rawInput
+        : null;
+    if (!input) return false;
+    if (input.IsDaemon === true || input.IsDaemon === "true") return true;
+    if (
+      tool.name === "schedule" &&
+      typeof input.CronExpression === "string" &&
+      input.CronExpression.trim().length > 0
+    ) {
+      const maxIterations =
+        typeof input.MaxIterations === "number"
+          ? input.MaxIterations
+          : typeof input.MaxIterations === "string"
+            ? Number(input.MaxIterations)
+            : undefined;
+      if (!Number.isFinite(maxIterations) || maxIterations! <= 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private hasRunningTools(): boolean {
     return [...this.toolCalls.values()].some(
       (tool) =>
         (tool.status === "pending" || tool.status === "in_progress") &&
-        !this.askQuestions.has(tool.toolCallId),
+        !this.isNonBlockingRunningTool(tool),
     );
   }
 
@@ -1667,6 +1921,8 @@ export class Session {
       backgroundPhase: turn.backgroundPhase,
     });
     turn.canceled = true;
+    turn.canceledAfterPromptResponse = !turn.awaitingPromptResponse;
+    turn.queuedSteers.length = 0;
     turn.activity.resolve();
     this.cancelPendingPermissions();
     if (!client) {
@@ -1812,6 +2068,19 @@ export class Session {
         ) as unknown as Record<string, unknown>,
       onSessionUpdate: (params) => {
         if (this.client === client) return this.handleSessionUpdate(params);
+      },
+      onWireSteerHandoff: (sessionId) => {
+        if (
+          this.client === client &&
+          this.activeTurn &&
+          (!this.conversationId || sessionId === this.conversationId)
+        ) {
+          this.fallbackChunkIds.clear();
+          this.activeTurn.heldErrorChunk = undefined;
+          this.activeTurn.sawInbandError = false;
+          this.activeTurn.lastAssistantMessage = undefined;
+          this.activeTurn.deferredAssistantItems.clear();
+        }
       },
       onPermissionRequest: (params) =>
         this.client === client
@@ -2273,6 +2542,13 @@ export class Session {
       }
       const text = `${this.messages.get(id) ?? ""}${content.text}`;
       this.messages.set(id, text);
+      if (
+        kind === "agent_message_chunk" &&
+        this.replayMode === "none" &&
+        this.activeTurn
+      ) {
+        this.activeTurn.lastAssistantMessage = text;
+      }
 
       const item: ProviderTimelineItem =
         kind === "agent_message_chunk"
@@ -2314,6 +2590,7 @@ export class Session {
       }
       const toolCallId =
         typeof update.toolCallId === "string" ? update.toolCallId : "tool";
+      if (RELAYED_SUBAGENT_TOOL_CALL_ID.test(toolCallId)) return;
       const current = this.toolCalls.get(toolCallId);
       if (kind === "tool_call") this.retiredToolCalls.delete(toolCallId);
       if (
@@ -2337,6 +2614,14 @@ export class Session {
         this.classifyAttemptTool(this.activeTurn, merged);
       }
       this.toolCalls.set(merged.toolCallId, merged);
+      if (
+        this.replayMode === "none" &&
+        (merged.status === "pending" || merged.status === "in_progress") &&
+        this.isNonBlockingRunningTool(merged) &&
+        merged.name !== "ask_question"
+      ) {
+        this.hasDaemonTasks = true;
+      }
       if (merged.name === "ask_question") {
         if (this.replayMode === "none" && this.activeTurn) {
           this.openAskQuestion(merged);
@@ -2362,6 +2647,18 @@ export class Session {
             filePath,
             merged.diff?.path === filePath ? merged.diff.oldText : undefined,
           );
+        }
+      }
+
+      if (merged.name === "update_steps" && merged.status !== "failed") {
+        if (merged.status === "completed") {
+          const todo = mapUpdateStepsTodo(merged.rawInput);
+          if (todo) {
+            this.recordOrEmitTimelineItem(todo);
+            return;
+          }
+        } else {
+          return;
         }
       }
 
@@ -2577,7 +2874,7 @@ export class Session {
     ) {
       if (
         this.config.mode !== "full-access" ||
-        update.currentModeId !== "auto"
+        update.currentModeId !== "default"
       ) {
         this.config = { ...this.config, mode: update.currentModeId };
         if (this.opened) {
@@ -2970,11 +3267,18 @@ export class Session {
           mimeType: part.mimeType,
         });
       } else if (part.type === "uploaded_file") {
-        const text = "Attached file: " + part.fileName + "\nPath: " + part.path;
+        const text = [
+          `Uploaded file: ${part.fileName}`,
+          `Path: ${part.path}`,
+          ...(part.mimeType ? [`MIME: ${part.mimeType}`] : []),
+          ...(typeof part.size === "number"
+            ? [`Size: ${part.size} bytes`]
+            : []),
+        ].join("\n");
         acpPrompt.push({ type: "text", text });
         textParts.push(text);
       } else {
-        const text = JSON.stringify(part);
+        const text = formatStructuredPromptPart(part);
         acpPrompt.push({ type: "text", text });
         textParts.push(text);
       }
@@ -3118,6 +3422,7 @@ export class Session {
     turn.hasFileModification = false;
     turn.heldErrorChunk = undefined;
     turn.sawInbandError = false;
+    turn.lastAssistantMessage = undefined;
     turn.deferredAssistantItems.clear();
     turn.backgroundForwardFromStep = undefined;
     turn.backgroundProjectedRevision = undefined;
@@ -3174,6 +3479,15 @@ export class Session {
         dbTurnError,
       );
     }
+    const lastAssistant = this.activeTurn?.lastAssistantMessage;
+    if (lastAssistant) {
+      const executorMatch =
+        TRAILING_EXECUTOR_ERROR_RE.exec(lastAssistant) ??
+        STANDALONE_EXECUTOR_ERROR_RE.exec(lastAssistant);
+      if (executorMatch?.[1]) {
+        return new AntigravityError(executorMatch[1], "AGENT_EXECUTION_ERROR");
+      }
+    }
     const assistantTexts = [...this.messages.entries()]
       .filter(([key]) => key.includes(":agent_message_chunk:"))
       .map(([, value]) => value.trim())
@@ -3196,7 +3510,8 @@ export class Session {
     turn: ActiveTurn,
     maxRetries: number,
   ): boolean {
-    if (this.closed || turn.canceled || !this.conversationId) return false;
+    if (this.closed || turn.canceled || turn.steered || !this.conversationId)
+      return false;
     if (turn.attempt >= maxRetries) return false;
     return (
       error instanceof AntigravityError &&
@@ -3634,6 +3949,143 @@ function extractBackgroundTaskId(state: AcpToolCallState): string | undefined {
     if (match?.[1]) return match[1];
   }
   return undefined;
+}
+
+function formatAttachmentHeader(
+  label: string,
+  number: unknown,
+  title: unknown,
+  url: unknown,
+  extras: Array<string | undefined>,
+  body?: unknown,
+): string {
+  const lines = [
+    `${label} #${String(number ?? "")}: ${String(title ?? "")}`,
+    ...(typeof url === "string" && url ? [url] : []),
+  ];
+  for (const extra of extras) {
+    if (extra) lines.push(extra);
+  }
+  if (typeof body === "string" && body) lines.push("", body);
+  return lines.join("\n");
+}
+
+function formatStructuredPromptPart(part: unknown): string {
+  if (!part || typeof part !== "object" || Array.isArray(part)) {
+    return JSON.stringify(part);
+  }
+  const rec = part as Record<string, unknown>;
+  switch (rec.type) {
+    case "forge_change_request":
+      return formatAttachmentHeader(
+        `${typeof rec.forge === "string" && rec.forge ? rec.forge : "github"} PR`,
+        rec.number,
+        rec.title,
+        rec.url,
+        [
+          typeof rec.projectPath === "string" && rec.projectPath
+            ? `Project: ${rec.projectPath}`
+            : undefined,
+          typeof rec.baseRefName === "string" && rec.baseRefName
+            ? `Base: ${rec.baseRefName}`
+            : undefined,
+          typeof rec.headRefName === "string" && rec.headRefName
+            ? `Head: ${rec.headRefName}`
+            : undefined,
+        ],
+        rec.body,
+      );
+    case "github_pr":
+      return formatAttachmentHeader(
+        "github PR",
+        rec.number,
+        rec.title,
+        rec.url,
+        [
+          typeof rec.baseRefName === "string" && rec.baseRefName
+            ? `Base: ${rec.baseRefName}`
+            : undefined,
+          typeof rec.headRefName === "string" && rec.headRefName
+            ? `Head: ${rec.headRefName}`
+            : undefined,
+        ],
+        rec.body,
+      );
+    case "forge_issue":
+      return formatAttachmentHeader(
+        `${typeof rec.forge === "string" && rec.forge ? rec.forge : "github"} Issue`,
+        rec.number,
+        rec.title,
+        rec.url,
+        [
+          typeof rec.projectPath === "string" && rec.projectPath
+            ? `Project: ${rec.projectPath}`
+            : undefined,
+        ],
+        rec.body,
+      );
+    case "github_issue":
+      return formatAttachmentHeader(
+        "github Issue",
+        rec.number,
+        rec.title,
+        rec.url,
+        [],
+        rec.body,
+      );
+    case "review": {
+      const lines = [
+        `Paseo review attachment (${String(rec.mode ?? "")})`,
+        `CWD: ${String(rec.cwd ?? "")}`,
+      ];
+      if (typeof rec.baseRef === "string" && rec.baseRef) {
+        lines.push(`Base: ${rec.baseRef}`);
+      }
+      const comments = Array.isArray(rec.comments) ? rec.comments : [];
+      comments.forEach((rawComment, index) => {
+        const comment =
+          rawComment && typeof rawComment === "object"
+            ? (rawComment as Record<string, unknown>)
+            : {};
+        const context =
+          comment.context && typeof comment.context === "object"
+            ? (comment.context as Record<string, unknown>)
+            : {};
+        lines.push(
+          "",
+          `Comment ${index + 1}: ${String(comment.filePath ?? "")}:${String(comment.side ?? "")}:${String(comment.lineNumber ?? "")}`,
+          String(comment.body ?? ""),
+          String(context.hunkHeader ?? ""),
+        );
+        const target =
+          context.targetLine && typeof context.targetLine === "object"
+            ? (context.targetLine as Record<string, unknown>)
+            : {};
+        const contextLines = Array.isArray(context.lines) ? context.lines : [];
+        for (const rawLine of contextLines) {
+          const line =
+            rawLine && typeof rawLine === "object"
+              ? (rawLine as Record<string, unknown>)
+              : {};
+          const isTarget =
+            line.oldLineNumber === target.oldLineNumber &&
+            line.newLineNumber === target.newLineNumber &&
+            line.type === target.type &&
+            line.content === target.content;
+          const prefix = isTarget ? "> " : "  ";
+          const oldLn = (line.oldLineNumber?.toString() ?? "-").padStart(2);
+          const newLn = (line.newLineNumber?.toString() ?? "-").padStart(2);
+          const marker = REVIEW_LINE_MARKERS[String(line.type ?? "")] ?? " ";
+          lines.push(
+            `${prefix}${oldLn} ${newLn} ${marker}${String(line.content ?? "")}`,
+          );
+        }
+      });
+      return lines.join("\n");
+    }
+    default:
+      return JSON.stringify(part);
+  }
 }
 
 function matchesBackgroundTaskTool(

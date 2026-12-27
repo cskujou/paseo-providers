@@ -381,6 +381,26 @@ input.on("line", (line) => {
       break;
     case "session/prompt": {
       const text = f.params.prompt[0]?.text;
+      // Native agy 1.6.x FinishSteer contract: a second session/prompt arriving
+      // while activePrompt is open resolves activePrompt with end_turn and transfers
+      // stream ownership without session/cancel.
+      if (activePrompt) {
+        if (text === "steer-reject") {
+          error(f, "steer rejected", -32000);
+          break;
+        }
+        const prev = activePrompt;
+        reply(prev, { stopReason: "end_turn" });
+        if (text === "steer-chain-1") {
+          activePrompt = f;
+          send(chunk("agent_message_chunk", "STEER_CHAIN_1"));
+          break;
+        }
+        activePrompt = undefined;
+        send(chunk("agent_message_chunk", "STEERED:" + text));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
       if (
         text === "early-end" ||
         text === "early-end-hold" ||
@@ -1392,6 +1412,139 @@ input.on("line", (line) => {
         reply(f, { stopReason: "end_turn" });
         break;
       }
+      if (text === "deferred-steer-reply") {
+        const logs = path.join(
+          process.env.HOME,
+          ".gemini",
+          "antigravity-cli",
+          "brain",
+          "fixture",
+          ".system_generated",
+          "logs",
+        );
+        mkdirSync(logs, { recursive: true });
+        appendFileSync(
+          path.join(logs, "transcript_full.jsonl"),
+          [
+            {
+              type: "USER_INPUT",
+              step_index: 4,
+              content: "deferred-steer-reply",
+            },
+            {
+              type: "PLANNER_RESPONSE",
+              step_index: 5,
+              status: "DONE",
+              content: "STEER_WHILE_BG_ALIVE",
+            },
+          ]
+            .map((r) => JSON.stringify(r))
+            .join("\n") + "\n",
+        );
+        send(chunk("agent_message_chunk", "STEER_WHILE_BG_ALIVE"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "mode-update-default") {
+        send(update("current_mode_update", { currentModeId: "default" }));
+        send(chunk("agent_message_chunk", "MODE_DEFAULT_SENT"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "mode-update-plan") {
+        send(update("current_mode_update", { currentModeId: "plan" }));
+        send(chunk("agent_message_chunk", "MODE_PLAN_SENT"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "relayed-subagent-tool") {
+        send(
+          update("tool_call", {
+            toolCallId: "11111111-2222-3333-4444-555555555555:call_sub_1",
+            name: "run_command",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: "echo sub" },
+          }),
+        );
+        send(chunk("agent_message_chunk", "RELAYED_IGNORED"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "wrapped-mcp-tool") {
+        send(
+          update("tool_call", {
+            toolCallId: "mcp-wrap-1",
+            name: "call_mcp_tool",
+            kind: "other",
+            title: "Run call_mcp_tool",
+            status: "completed",
+            rawInput: {
+              ServerName: "github",
+              ToolName: "run_query",
+              Arguments: { command: "not-a-shell", repo: "paseo" },
+            },
+            rawOutput: { ok: true },
+          }),
+        );
+        send(chunk("agent_message_chunk", "WRAPPED_MCP_DONE"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "executor-error-inband") {
+        send(
+          chunk(
+            "agent_message_chunk",
+            "partial reply\n⚠ agent executor error: model overloaded\n",
+          ),
+        );
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "unbounded-cron-tool") {
+        send(
+          update("tool_call", {
+            toolCallId: "cron-unbounded-1",
+            name: "schedule",
+            kind: "other",
+            title: "Run schedule",
+            status: "in_progress",
+            rawInput: {
+              CronExpression: "*/5 * * * *",
+              Prompt: "Check build health",
+            },
+          }),
+        );
+        send(chunk("agent_message_chunk", "CRON_REGISTERED"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
+      if (text === "update-steps-tool") {
+        send(
+          update("tool_call", {
+            toolCallId: "steps-1",
+            name: "update_steps",
+            kind: "other",
+            title: "Update steps",
+            status: "in_progress",
+            rawInput: {
+              steps: [
+                { title: "Audit plugin", status: "done" },
+                { title: "Fix wire steer", status: "in_progress" },
+              ],
+            },
+          }),
+        );
+        send(
+          update("tool_call_update", {
+            toolCallId: "steps-1",
+            status: "completed",
+          }),
+        );
+        send(chunk("agent_message_chunk", "STEPS_DONE"));
+        reply(f, { stopReason: "end_turn" });
+        break;
+      }
       if (text === "ask-color") {
         send(chunk("user_message_chunk", text));
         send(
@@ -1434,6 +1587,10 @@ input.on("line", (line) => {
       break;
     }
     case "session/cancel":
+      appendFileSync(
+        path.join(process.env.HOME, "fixture-cancels.txt"),
+        "cancel\n",
+      );
       if (activePrompt) {
         reply(activePrompt, { stopReason: "cancelled" });
         activePrompt = undefined;

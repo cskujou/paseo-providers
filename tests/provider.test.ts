@@ -1592,9 +1592,431 @@ describe("Antigravity provider public contract", () => {
     ).toEqual([]);
   });
 
-  it("does not advertise steering without a native acknowledgement", async () => {
+  it("advertises prompt.steer and supports native wire steering without session/cancel or restarting agy", async () => {
     const h = await harness();
-    expect(h.connection.capabilities.includes("prompt.steer")).toBe(false);
+    expect(h.connection.capabilities.includes("prompt.steer")).toBe(true);
+    await h.open();
+    await h.prompt("first", "hold");
+    const started = await h.wait(
+      "session.turn",
+      (event) => event.state === "started",
+    );
+
+    // Rejected wire steer fails only its receipt and leaves the running turn intact
+    await h.connection.send({
+      type: "session.prompt",
+      sessionId: "s",
+      prompt: {
+        clientMessageId: "steer-bad",
+        delivery: "steer",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "steer-reject" }],
+        },
+      },
+    });
+    const badReceipt = await h.wait(
+      "session.prompt_result",
+      (e) => e.clientMessageId === "steer-bad",
+    );
+    expect(badReceipt.result.type).toBe("failed");
+
+    // Chained wire steers hand off seamlessly with zero session/cancel and same ACP process
+    await h.connection.send({
+      type: "session.prompt",
+      sessionId: "s",
+      prompt: {
+        clientMessageId: "steer-1",
+        delivery: "steer",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "steer-chain-1" }],
+        },
+      },
+    });
+    const r1 = await h.wait(
+      "session.prompt_result",
+      (e) => e.clientMessageId === "steer-1",
+    );
+    expect(r1.result).toEqual({ type: "steer", turnId: started.turnId });
+
+    await h.connection.send({
+      type: "session.prompt",
+      sessionId: "s",
+      prompt: {
+        clientMessageId: "steer-2",
+        delivery: "steer",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "final-steer" }],
+        },
+      },
+    });
+    const r2 = await h.wait(
+      "session.prompt_result",
+      (e) => e.clientMessageId === "steer-2",
+    );
+    expect(r2.result).toEqual({ type: "steer", turnId: started.turnId });
+
+    await h.wait(
+      "session.turn",
+      (e) => e.turnId === started.turnId && e.state === "completed",
+    );
+    expect(
+      h.events.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "assistant_message" &&
+          e.item.text === "STEERED:final-steer",
+      ),
+    ).toBe(true);
+    expect(
+      (await readFile(path.join(h.cwd, "fixture-processes.txt"), "utf8"))
+        .trim()
+        .split("\n"),
+    ).toHaveLength(1);
+    await expect(
+      readFile(path.join(h.cwd, "fixture-cancels.txt"), "utf8"),
+    ).rejects.toThrow();
+  });
+
+  it("steers during background waiting without canceling or killing running background tasks", async () => {
+    const h = await harness();
+    await h.open();
+    await h.prompt("bg", "background-held");
+    const started = await h.wait("session.turn", (e) => e.state === "started");
+    await h.wait(
+      "session.notice",
+      (e) => e.notice.title === "Background task is running",
+    );
+
+    // Send a steered follow-up while background task fixture/task-2 is still running
+    await h.connection.send({
+      type: "session.prompt",
+      sessionId: "s",
+      prompt: {
+        clientMessageId: "steer-bg",
+        delivery: "steer",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "deferred-steer-reply" }],
+        },
+      },
+    });
+    const receipt = await h.wait(
+      "session.prompt_result",
+      (e) => e.clientMessageId === "steer-bg",
+    );
+    expect(receipt.result).toEqual({ type: "steer", turnId: started.turnId });
+    await h.wait(
+      "timeline.item",
+      (e) =>
+        e.item.type === "assistant_message" &&
+        e.item.text === "STEER_WHILE_BG_ALIVE",
+    );
+
+    // Now the original background task finishes AFTER the steered prompt
+    const transcriptFile = path.join(
+      h.cwd,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "fixture",
+      ".system_generated",
+      "logs",
+      "transcript_full.jsonl",
+    );
+    const existing = await readFile(transcriptFile, "utf8");
+    await writeFile(
+      transcriptFile,
+      existing +
+        [
+          {
+            type: "SYSTEM_MESSAGE",
+            step_index: 6,
+            status: "DONE",
+            content:
+              'Task id "fixture/task-2" finished with result:\nCommand exited with code 0.',
+          },
+          {
+            type: "PLANNER_RESPONSE",
+            step_index: 7,
+            status: "DONE",
+            content: "BG_FINISHED_AFTER_STEER",
+          },
+        ]
+          .map((record) => JSON.stringify(record))
+          .join("\n") +
+        "\n",
+    );
+
+    await h.wait(
+      "session.turn",
+      (e) => e.turnId === started.turnId && e.state === "completed",
+    );
+    expect(
+      h.events.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "assistant_message" &&
+          e.item.text === "BG_FINISHED_AFTER_STEER",
+      ),
+    ).toBe(true);
+    // Single warm process, zero session/cancel frames
+    expect(
+      (await readFile(path.join(h.cwd, "fixture-processes.txt"), "utf8"))
+        .trim()
+        .split("\n"),
+    ).toHaveLength(1);
+    await expect(
+      readFile(path.join(h.cwd, "fixture-cancels.txt"), "utf8"),
+    ).rejects.toThrow();
+  });
+
+  it("keeps the warm ACP process alive on clean in-flight session.interrupt", async () => {
+    const h = await harness();
+    await h.open();
+    await h.prompt("first", "hold");
+    await h.wait("session.turn", (e) => e.state === "started");
+    await h.connection.send({
+      type: "session.interrupt",
+      requestId: "clean-cancel",
+      sessionId: "s",
+    });
+    await h.wait("request.completed", (e) => e.requestId === "clean-cancel");
+    await h.wait("session.turn", (e) => e.state === "canceled");
+    await h.prompt("second", "next");
+    await h.wait("session.turn", (e) => e.state === "completed");
+    expect(
+      (await readFile(path.join(h.cwd, "fixture-processes.txt"), "utf8"))
+        .trim()
+        .split("\n"),
+    ).toHaveLength(1);
+  });
+
+  it("preserves full-access mode on current_mode_update(default), classifies mode tiers, and handles agy 1.5.21+/1.5.26+ updates", async () => {
+    const provider = createAntigravityProvider();
+    expect((provider as { catalogRefresh?: string }).catalogRefresh).toBe(
+      "on_demand",
+    );
+
+    const h = await harness();
+    await h.open({
+      config: {
+        cwd: h.cwd,
+        env: {},
+        persist: true,
+        mcpServers: {},
+        settings: {},
+        mode: "full-access",
+      },
+    });
+    const configEvent = h.events
+      .filter((e) => e.type === "session.config")
+      .at(-1);
+    expect(configEvent?.config.mode).toBe("full-access");
+    const modesById = new Map(
+      (configEvent?.config.modes ?? []).map((m) => [
+        m.id,
+        m as unknown as Record<string, unknown>,
+      ]),
+    );
+    expect(modesById.get("default")).toMatchObject({
+      permissionTier: "safe",
+      icon: "Shield",
+    });
+    expect(modesById.get("accept-edits")).toMatchObject({
+      permissionTier: "moderate",
+      icon: "ShieldPlus",
+    });
+    expect(modesById.get("auto")).toMatchObject({
+      permissionTier: "dangerous",
+      isUnattended: false,
+      icon: "ShieldAlert",
+    });
+    expect(modesById.get("full-access")).toMatchObject({
+      permissionTier: "dangerous",
+      colorTier: "dangerous",
+      icon: "ShieldOff",
+    });
+
+    // current_mode_update("default") must NOT downgrade full-access
+    await h.prompt("m1", "mode-update-default");
+    await h.wait("session.turn", (e) => e.state === "completed");
+    expect(
+      h.events.filter((e) => e.type === "session.config").at(-1)?.config.mode,
+    ).toBe("full-access");
+
+    // current_mode_update("plan") DOES switch out of full-access
+    const completedCount1 = h.events.filter(
+      (e) => e.type === "session.turn" && e.state === "completed",
+    ).length;
+    await h.prompt("m2", "mode-update-plan");
+    await h.wait(
+      "session.turn",
+      (e) =>
+        e.state === "completed" &&
+        h.events.filter(
+          (ev) => ev.type === "session.turn" && ev.state === "completed",
+        ).length > completedCount1,
+    );
+    expect(
+      h.events.filter((e) => e.type === "session.config").at(-1)?.config.mode,
+    ).toBe("plan");
+
+    // Relayed subagent tool calls (<uuid>:<call-id>) are filtered and do not block turn completion
+    const completedCount2 = h.events.filter(
+      (e) => e.type === "session.turn" && e.state === "completed",
+    ).length;
+    await h.prompt("relayed", "relayed-subagent-tool");
+    await h.wait(
+      "session.turn",
+      (e) =>
+        e.state === "completed" &&
+        h.events.filter(
+          (ev) => ev.type === "session.turn" && ev.state === "completed",
+        ).length > completedCount2,
+    );
+    expect(
+      h.events.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "tool_call" &&
+          e.item.id.includes("call_sub_1"),
+      ),
+    ).toBe(false);
+
+    // Native call_mcp_tool wrapper unwraps to ServerName.ToolName with unknown detail (not shell)
+    const completedCount3 = h.events.filter(
+      (e) => e.type === "session.turn" && e.state === "completed",
+    ).length;
+    await h.prompt("mcp", "wrapped-mcp-tool");
+    await h.wait(
+      "session.turn",
+      (e) =>
+        e.state === "completed" &&
+        h.events.filter(
+          (ev) => ev.type === "session.turn" && ev.state === "completed",
+        ).length > completedCount3,
+    );
+    const wrappedCard = h.events.find(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.item.type === "tool_call" &&
+        e.item.name === "github.run_query",
+    );
+    expect(
+      wrappedCard?.type === "timeline.item" && wrappedCard.item,
+    ).toMatchObject({
+      type: "tool_call",
+      name: "github.run_query",
+      detail: {
+        type: "unknown",
+        input: { command: "not-a-shell", repo: "paseo" },
+      },
+    });
+
+    // update_steps renders native todo checklist without emitting noisy tool_call rows
+    const completedCount4 = h.events.filter(
+      (e) => e.type === "session.turn" && e.state === "completed",
+    ).length;
+    await h.prompt("steps", "update-steps-tool");
+    await h.wait(
+      "session.turn",
+      (e) =>
+        e.state === "completed" &&
+        h.events.filter(
+          (ev) => ev.type === "session.turn" && ev.state === "completed",
+        ).length > completedCount4,
+    );
+    const todoEvent = h.events.find(
+      (e) => e.type === "timeline.item" && e.item.type === "todo",
+    );
+    expect(todoEvent?.type === "timeline.item" && todoEvent.item).toMatchObject(
+      {
+        type: "todo",
+        id: "acp-plan",
+        items: [
+          { text: "Audit plugin", completed: true, status: "completed" },
+          { text: "Fix wire steer", completed: false, status: "in_progress" },
+        ],
+      },
+    );
+    expect(
+      h.events.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "tool_call" &&
+          e.item.name === "update_steps",
+      ),
+    ).toBe(false);
+
+    // Unbounded recurring cron settles immediately and keeps runtime protected from idle stop
+    const completedCount5 = h.events.filter(
+      (e) => e.type === "session.turn" && e.state === "completed",
+    ).length;
+    await h.prompt("cron", "unbounded-cron-tool");
+    await h.wait(
+      "session.turn",
+      (e) =>
+        e.state === "completed" &&
+        h.events.filter(
+          (ev) => ev.type === "session.turn" && ev.state === "completed",
+        ).length > completedCount5,
+    );
+    await h.connection.send({
+      type: "session.can_stop_runtime",
+      sessionId: "s",
+      requestId: "cron-idle",
+    });
+    expect(
+      (
+        await h.wait(
+          "session.can_stop_runtime",
+          (e) => e.requestId === "cron-idle",
+        )
+      ).canStop,
+    ).toBe(false);
+
+    // In-band executor error with stopReason: end_turn fails the turn with extracted message
+    await h.prompt("exec-err", "executor-error-inband");
+    const failed = await h.wait("session.turn", (e) => e.state === "failed");
+    expect(failed.error?.message).toBe(
+      "agent executor error: model overloaded",
+    );
+  });
+
+  it("rejects duplicate concurrent session.open calls for the same session ID", async () => {
+    const h = await harness();
+    const first = h.connection.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "dup-session",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        persist: true,
+        mcpServers: {},
+        settings: {},
+      },
+      history: "skip",
+    });
+    const second = h.connection.send({
+      type: "session.open",
+      requestId: "open-2",
+      sessionId: "dup-session",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        persist: true,
+        mcpServers: {},
+        settings: {},
+      },
+      history: "skip",
+    });
+    await first;
+    await expect(second).rejects.toThrow("already open");
+    await h.wait("session.ready", (e) => e.requestId === "open-1");
   });
   it("answers the exact permission choice and does not auto-answer choosers", async () => {
     const h = await harness();

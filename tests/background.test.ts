@@ -447,3 +447,110 @@ it("tracks finite cron wakeups and settles a successfully killed schedule, not a
     await rm(home, { recursive: true, force: true });
   }
 });
+
+it("treats unbounded recurring cron schedules as non-blocking daemons and carries running tasks across steered USER_INPUT", async () => {
+  const home = await mkdtemp(
+    path.join(os.tmpdir(), "agy-unbounded-cron-steer-"),
+  );
+  const dir = path.join(
+    home,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    "fixture",
+    ".system_generated",
+    "logs",
+  );
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, "transcript_full.jsonl");
+  const records: Record<string, unknown>[] = [
+    { type: "USER_INPUT", step_index: 0 },
+    {
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      tool_calls: [
+        {
+          name: "schedule",
+          args: { Prompt: "Check status", CronExpression: "*/5 * * * *" },
+        },
+      ],
+    },
+    {
+      type: "GENERIC",
+      step_index: 2,
+      status: "RUNNING",
+      content:
+        "Tool is running as a background task with task id: fixture/task-2\nTask Description: Cron: */5 * * * *",
+    },
+    {
+      type: "PLANNER_RESPONSE",
+      step_index: 3,
+      status: "DONE",
+      content: "scheduled",
+    },
+  ];
+  const save = () =>
+    writeFile(file, records.map((r) => JSON.stringify(r)).join("\n"));
+  try {
+    await save();
+    expect(await readBackgroundTurn("fixture", { HOME: home })).toMatchObject({
+      settled: true,
+      tasks: [{ id: "fixture/task-2", daemon: true, completed: false }],
+    });
+
+    // Now test an active non-daemon background task surviving a mid-turn steered USER_INPUT
+    records.length = 0;
+    records.push(
+      { type: "USER_INPUT", step_index: 0 },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "sleep 30" } },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 2,
+        status: "RUNNING",
+        content:
+          "Tool is running as a background task with task id: fixture/task-3",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        status: "DONE",
+        content: "running in bg",
+      },
+      { type: "USER_INPUT", step_index: 4, content: "steered follow-up" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 5,
+        status: "DONE",
+        content: "acknowledged steer",
+      },
+    );
+    await save();
+    expect(await readBackgroundTurn("fixture", { HOME: home })).toMatchObject({
+      settled: false,
+      userStep: 4,
+      tasks: [{ id: "fixture/task-3", daemon: false, completed: false }],
+    });
+
+    // A system force-stop / server restart notice clears all prior pending tasks
+    records.push(
+      {
+        type: "SYSTEM_MESSAGE",
+        step_index: 6,
+        status: "DONE",
+        content:
+          "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+      },
+      { type: "USER_INPUT", step_index: 7, content: "fresh turn" },
+    );
+    await save();
+    expect(await readBackgroundTurn("fixture", { HOME: home })).toBe(null);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

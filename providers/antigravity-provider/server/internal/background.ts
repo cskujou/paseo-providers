@@ -54,7 +54,11 @@ export async function readBackgroundTurn(
   for await (const record of readConversationRecords(conversationId, env)) {
     if (record.type === "USER_INPUT") {
       userStep = record.step_index;
-      tasks = new Map();
+      // Completed tasks belong to previous turns; still-running background tasks
+      // survive mid-turn steers into the follow-up prompt until completed or stopped.
+      for (const [id, task] of tasks) {
+        if (task.completed) tasks.delete(id);
+      }
       calls.length = 0;
       revision = createHash("sha256");
       continuationStep = undefined;
@@ -122,18 +126,24 @@ export async function readBackgroundTurn(
           : typeof args?.MaxIterations === "string"
             ? Number(args.MaxIterations)
             : undefined;
+      const hasFiniteIterations =
+        Number.isFinite(maxIterations) && maxIterations! > 0;
+      const isUnboundedCron = isCron && !hasFiniteIterations;
       tasks.set(backgroundMatch[1]!, {
         id: backgroundMatch[1]!,
         toolName,
         command,
         prompt,
-        daemon: args?.IsDaemon === true || args?.IsDaemon === "true",
+        daemon:
+          args?.IsDaemon === true ||
+          args?.IsDaemon === "true" ||
+          isUnboundedCron,
         timerCondition:
           typeof args?.TimerCondition === "string"
             ? args.TimerCondition
             : undefined,
         remainingRuns: isCron
-          ? Number.isFinite(maxIterations) && maxIterations! > 0
+          ? hasFiniteIterations
             ? maxIterations
             : Number.POSITIVE_INFINITY
           : 1,
@@ -172,6 +182,13 @@ export async function readBackgroundTurn(
       }
     }
     if (record.type === "SYSTEM_MESSAGE") {
+      if (
+        /All your subagents and background tasks have been stopped/i.test(text)
+      ) {
+        for (const task of tasks.values()) {
+          task.completed = true;
+        }
+      }
       const finishMatch =
         /Task id "([\w-]+\/task-\d+)" finished with result:/.exec(text);
       const messageMatch =

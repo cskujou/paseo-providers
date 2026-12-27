@@ -164,6 +164,75 @@ export class Watch {
       c.approvals === 0
     );
   }
+  /** Return the unique open prompt wire id eligible for native wire steer, if any. */
+  steerTarget(nativeSessionId?: string): Id | undefined {
+    const t = this.turn;
+    if (
+      !t?.nativeSessionId ||
+      t.canceled ||
+      t.stopTokens.size ||
+      this.stops.size
+    )
+      return undefined;
+    const target = nativeSessionId ?? t.nativeSessionId;
+    if (target !== t.nativeSessionId) return undefined;
+    for (const s of this.sessions.values())
+      if (
+        s.replay ||
+        s.cancelPrompts.size ||
+        s.cancelTools.size ||
+        s.cancelApprovals.size
+      )
+        return undefined;
+    const c = this.counts();
+    if (c.openPrompts !== 1 || c.approvals !== 0) return undefined;
+    const s = this.sessions.get(target);
+    if (!s || s.prompts.size !== 1) return undefined;
+    return s.prompts.values().next().value;
+  }
+  /** Keep a still-unanswered steered RPC visible to Stop and canContinue() after predecessor fails. */
+  retainSteer(sessionId: string, fromId: Id, wireId: Id, now: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s?.prompts.has(fromId) || this.calls.has(wireId)) return;
+    this.calls.set(wireId, {
+      method: "session/prompt",
+      session: sessionId,
+      at: now,
+    });
+    s.prompts.add(wireId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) s.cancelPrompts.set(wireId, cancelAt);
+  }
+  /** Transfer active prompt tracking across a native wire steer without ending the turn. */
+  handoffPrompt(sessionId: string, fromId: Id, toId: Id, now: number): boolean {
+    const s = this.sessions.get(sessionId);
+    const call = this.calls.get(fromId);
+    if (
+      !s ||
+      !call ||
+      call.method !== "session/prompt" ||
+      call.session !== sessionId ||
+      !s.prompts.has(fromId) ||
+      this.calls.has(toId)
+    )
+      return false;
+    this.calls.delete(fromId);
+    this.calls.set(toId, call);
+    s.prompts.delete(fromId);
+    s.prompts.add(toId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) {
+      s.cancelPrompts.delete(fromId);
+      s.cancelPrompts.set(toId, cancelAt);
+    }
+    if (this.turn) {
+      this.turn.trailingText = false;
+    }
+    this.quietSince = undefined;
+    this.activity.resetQuiet(now);
+    this.reconcileRecovery(now);
+    return true;
+  }
   /** Authoritative per-turn wire progress; ignores replay, retired echoes, and prior-turn tools. */
   turnProgress(turnId: string): { resumed: boolean; progress: boolean } {
     const t = this.turn;

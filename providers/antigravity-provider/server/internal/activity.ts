@@ -57,6 +57,11 @@ export class Activity {
   end() {
     this.live = undefined;
   }
+  resetQuiet(now: number) {
+    if (!this.live) return;
+    this.live.last = now;
+    this.live.reported = false;
+  }
   get lastActivityAt() {
     return this.live?.last;
   }

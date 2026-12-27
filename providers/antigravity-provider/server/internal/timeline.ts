@@ -71,15 +71,75 @@ function stripToolSummary(rawInput: JsonValue): JsonValue {
   return rawInput;
 }
 
+function readWrappedMcpCall(
+  state: AcpToolCallState,
+): { server: string; tool: string; args: JsonValue } | undefined {
+  if (state.name !== "call_mcp_tool") return undefined;
+  const input = asRecord(state.rawInput);
+  const server = asString(input.ServerName);
+  const tool = asString(input.ToolName);
+  if (!server || !tool) return undefined;
+  return {
+    server,
+    tool,
+    args: (input.Arguments !== undefined ? input.Arguments : null) as JsonValue,
+  };
+}
+
 export function resolveDisplayToolName(
   state: AcpToolCallState,
   mcpServerNames: readonly string[] = [],
 ): string {
+  const wrapped = readWrappedMcpCall(state);
+  if (wrapped) return `${wrapped.server}.${wrapped.tool}`;
   const rawName = state.name ?? state.title ?? "Antigravity tool";
   const mcp = state.name
     ? readMcpIdentity(state.name, [...mcpServerNames, "paseo"])
     : undefined;
   return mcp ? `${mcp.server}.${mcp.tool}` : rawName;
+}
+
+export function mapUpdateStepsTodo(
+  rawInput: JsonValue,
+): Extract<ProviderTimelineItem, { type: "todo" }> | null {
+  const input = asRecord(rawInput);
+  if (!Array.isArray(input.steps)) return null;
+  const validStatuses = new Set([
+    "pending",
+    "in_progress",
+    "done",
+    "completed",
+    "skipped",
+    "failed",
+  ]);
+  const counts = new Map<string, number>();
+  const items: Extract<ProviderTimelineItem, { type: "todo" }>["items"] = [];
+  for (const entry of input.steps) {
+    const rec = asRecord(entry);
+    const title = asString(rec.title)?.trim();
+    const status = asString(rec.status);
+    if (!title || !status || !validStatuses.has(status)) return null;
+    const occurrence = (counts.get(title) ?? 0) + 1;
+    counts.set(title, occurrence);
+    const id = JSON.stringify([title, occurrence]);
+    const completed =
+      status === "done" || status === "completed" || status === "skipped";
+    const text =
+      status === "skipped" || status === "failed"
+        ? `${title} (${status})`
+        : title;
+    items.push({
+      id,
+      text,
+      completed,
+      status: completed
+        ? "completed"
+        : status === "in_progress"
+          ? "in_progress"
+          : "pending",
+    });
+  }
+  return { type: "todo", id: "acp-plan", items };
 }
 
 export function mergeAcpToolCall(
@@ -233,6 +293,14 @@ export function buildToolDetail(
   state: AcpToolCallState,
   mcpServerNames: readonly string[] = [],
 ): ProviderToolCallDetail {
+  const wrapped = readWrappedMcpCall(state);
+  if (wrapped) {
+    return {
+      type: "unknown",
+      input: wrapped.args,
+      output: state.rawOutput ?? (state.textContent ? state.textContent : null),
+    };
+  }
   const mcp = state.name
     ? readMcpIdentity(state.name, [...mcpServerNames, "paseo"])
     : undefined;
