@@ -51,6 +51,7 @@ describe("ACP transport", () => {
       expect(client.agentCapabilities.clientCaps).toEqual({
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        elicitation: { form: {} },
       });
       await client.notify("session/cancel", { sessionId: "fixture" });
       expect(await client.request("test/barrier", {})).toEqual({

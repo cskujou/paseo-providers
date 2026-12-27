@@ -55,6 +55,10 @@ export interface ViewStyle {
   maxHeight?: DimensionValue;
   backgroundColor?: string;
   borderColor?: string;
+  borderTopColor?: string;
+  borderBottomColor?: string;
+  borderLeftColor?: string;
+  borderRightColor?: string;
   borderRadius?: number;
   borderWidth?: number;
   borderLeftWidth?: number;
@@ -160,9 +164,7 @@ export interface TextInputProps extends AccessibilityProps {
 export declare const View: ComponentType<ViewProps>;
 export declare const Text: ComponentType<TextProps>;
 export declare const Pressable: ComponentType<PressableProps>;
-export declare class ScrollView {
-  props: ScrollViewProps;
-}
+export declare const ScrollView: ComponentType<ScrollViewProps>;
 export declare class FlatList<ItemT = unknown> {
   props: FlatListProps<ItemT>;
   ref?: Ref<FlatList<ItemT>>;

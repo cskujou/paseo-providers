@@ -29,16 +29,19 @@ import {
   STALL_TIMEOUT_SECONDS_MIN,
   autoCompactSettings,
   type AutoCompactSettings,
+  type LocalActivitySettings,
   type McpLazyProxySettings,
   type ParseIntResult,
   type StallRecoverySettings,
   type TitleSyncSettings,
   type autoCompactSettingsSchema,
+  type localActivitySettingsSchema,
   type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type titleSyncSettingsSchema,
   type usageQuotaSettingsSchema,
   formatTokensCompact,
+  localActivitySettings,
   mcpLazyProxySettings,
   parseDirectTools,
   parseMaxContinuations,
@@ -1352,10 +1355,111 @@ function TitleSyncSection({
   );
 }
 
+function LocalActivitySection({
+  theme,
+  layout,
+  settings,
+}: PluginSurfaceProps & {
+  settings: SettingsState<typeof localActivitySettingsSchema>;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  if (settings.status === "loading") {
+    return (
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
+  }
+  if (settings.status === "error") {
+    return (
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("loadErrorTitle")}
+            hint={settings.error}
+            actionLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reload()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+  if (settings.status === "invalid") {
+    return (
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("invalidTitle")}
+            hint={`${t("invalidHint")} (${settings.error})`}
+            actionLabel={t("resetDefaultsButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reset()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  return (
+    <View style={{ gap: layout.compact ? 12 : 16 }}>
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("localActivityEnableLabel")}
+            hint={t("localActivityEnableHint")}
+            value={settings.values.enabled}
+            disabled={settings.saving}
+            onValueChange={(nextEnabled: LocalActivitySettings["enabled"]) => {
+              void settings
+                .save({ enabled: nextEnabled }, settings.revision)
+                .then((ok) => {
+                  if (ok) {
+                    toast.show(
+                      nextEnabled
+                        ? t("localActivityEnabledToast")
+                        : t("localActivityDisabledToast"),
+                      { variant: "success" },
+                    );
+                  }
+                });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      {settings.saveError ? (
+        <SaveErrorBanner
+          theme={theme}
+          layout={layout}
+          locale={locale}
+          title={t("saveErrorTitle")}
+          error={settings.saveError}
+          reloadLabel={t("reloadButton")}
+          disabled={settings.saving}
+          onReload={() => void settings.reload()}
+        />
+      ) : null}
+      <Text
+        accessibilityLanguage={locale}
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          lineHeight: 18,
+        }}
+      >
+        {t("localActivityFooterNote")}
+      </Text>
+    </View>
+  );
+}
+
 export function PluginSettingsScreen(props: PluginSurfaceProps) {
   const usageSettings = useSettings(usageQuotaSettings);
   const recoverySettings = useSettings(stallRecoverySettings);
   const mcpProxySettings = useSettings(mcpLazyProxySettings);
+  const localActivity = useSettings(localActivitySettings);
   const compactSettings = useSettings(autoCompactSettings);
   const titleSync = useSettings(titleSyncSettings);
 
@@ -1363,6 +1467,7 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
     usageSettings.status === "loading" &&
     recoverySettings.status === "loading" &&
     mcpProxySettings.status === "loading" &&
+    localActivity.status === "loading" &&
     compactSettings.status === "loading" &&
     titleSync.status === "loading"
   ) {
@@ -1374,6 +1479,7 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
       <UsageQuotaSection {...props} settings={usageSettings} />
       <StallRecoverySection {...props} settings={recoverySettings} />
       <McpProxySection {...props} settings={mcpProxySettings} />
+      <LocalActivitySection {...props} settings={localActivity} />
       <AutoCompactSection {...props} settings={compactSettings} />
       <TitleSyncSection {...props} settings={titleSync} />
     </View>

@@ -157,6 +157,25 @@ export const titleSyncSettings = defineSettings({
   schema: titleSyncSettingsSchema,
 });
 
+export const LOCAL_ACTIVITY_DEFAULTS = {
+  enabled: false,
+} as const;
+
+export const localActivitySettingsSchema = z.object({
+  enabled: z.boolean().default(LOCAL_ACTIVITY_DEFAULTS.enabled),
+});
+
+export type LocalActivitySettings = z.output<
+  typeof localActivitySettingsSchema
+>;
+
+export const localActivitySettings = defineSettings({
+  id: "local-activity",
+  scope: "host",
+  version: 1,
+  schema: localActivitySettingsSchema,
+});
+
 export const MIN_THRESHOLD_TOKENS = 50_000;
 export const MAX_THRESHOLD_TOKENS = 1_000_000;
 export const DEFAULT_THRESHOLD_TOKENS = 272_000;

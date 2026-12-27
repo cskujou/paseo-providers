@@ -1,4 +1,6 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
@@ -10,8 +12,17 @@ import {
   diagnosticDetails,
   logDiagnostic,
 } from "./diagnostics.js";
+import type { AcpElicitationResponse } from "./elicitation.js";
 import { stopProcessGroup } from "./process-group.js";
+import { PromptSanitizer } from "./prompt-sanitize.js";
+import { NativeToolCards } from "./subagent-definitions.js";
+import { ToolResultMapper } from "./tool-results.js";
 import { Watch } from "./watch.js";
+import {
+  JOB_SETUP_FAILED,
+  JOB_START_FAILED,
+  windowsJobLaunch,
+} from "./windows-job.js";
 import {
   DEFAULT_STEER_TIMEOUT_MS,
   WireSteer,
@@ -76,19 +87,30 @@ export interface AcpClientOptions {
   env?: Record<string, string>;
   skipPermissions?: boolean;
   startupTimeoutMs?: number;
+  useWindowsJob?: boolean;
   watch?: Watch;
   onStall?(turnId: string): void;
+  onBlockedTurn?(turnId: string): void;
   mapIncomingFrame?(frame: Record<string, unknown>): Record<string, unknown>;
   onSessionUpdate?(params: AcpSessionUpdateParams): void | Promise<void>;
   onWireSteerHandoff?(sessionId: string, wireId: string): void;
   onPermissionRequest?(
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome>;
+  onElicitationRequest?(
+    params: Record<string, unknown>,
+  ): Promise<AcpElicitationResponse>;
   onExit?(error: AntigravityError): void;
 }
 
 export class AcpClient {
-  private readonly child;
+  private readonly child: ChildProcess;
+  private readonly stdinStream: Writable;
+  private readonly stdoutStream: Readable;
+  private readonly stderrStream: Readable;
+  private readonly sentinel?: Readable;
+  private readonly useWindowsJob: boolean;
+  private treeExited = false;
   private readonly pending = new Map<string | number, PendingRpc>();
   private readonly watchTimer: ReturnType<typeof setInterval> | null = null;
   private sequence = 0;
@@ -99,6 +121,9 @@ export class AcpClient {
   private updateTail: Promise<void> = Promise.resolve();
   private readonly exited: Promise<void>;
   private readonly wireSteer: WireSteer;
+  private readonly promptSanitizer = new PromptSanitizer();
+  private readonly nativeCards = new NativeToolCards();
+  private readonly toolResults = new ToolResultMapper();
   public readonly skipPermissions: boolean;
   public readonly watch?: Watch;
   public agentCapabilities: Record<string, unknown> = {};
@@ -116,12 +141,46 @@ export class AcpClient {
     const acpArgs = this.skipPermissions
       ? [...launch.args, "acp", "--dangerously-skip-permissions"]
       : [...launch.args, "acp"];
-    this.child = spawnProcess(launch.command, acpArgs, {
-      env: { ...launch.env, ...env },
-      cwd,
-      stdio: "pipe",
-      detached: process.platform !== "win32",
-    });
+    this.useWindowsJob =
+      process.platform === "win32" && Boolean(options.useWindowsJob);
+    if (this.useWindowsJob) {
+      const run = windowsJobLaunch(launch.command, acpArgs);
+      this.child = spawn(run.command, run.args, {
+        env: { ...launch.env, ...env, ...run.env },
+        cwd,
+        shell: false,
+        detached: false,
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "ignore", "pipe", "pipe", "pipe", "pipe"],
+      });
+      const [stdin, stdout, stderr, sentinel] = this.child.stdio.slice(
+        3,
+        7,
+      ) as [Writable, Readable, Readable, Readable];
+      this.stdinStream = stdin;
+      this.stdoutStream = stdout;
+      this.stderrStream = stderr;
+      this.sentinel = sentinel;
+      const markTreeExited = () => {
+        this.treeExited = true;
+      };
+      sentinel
+        .once("end", markTreeExited)
+        .once("close", markTreeExited)
+        .once("error", markTreeExited)
+        .resume();
+    } else {
+      const spawned = spawnProcess(launch.command, acpArgs, {
+        env: { ...launch.env, ...env },
+        cwd,
+        stdio: "pipe",
+        detached: process.platform !== "win32",
+      });
+      this.child = spawned;
+      this.stdinStream = spawned.stdin;
+      this.stdoutStream = spawned.stdout;
+      this.stderrStream = spawned.stderr;
+    }
     if (this.watch) {
       const watch = this.watch;
       const limits = watch.limits;
@@ -133,6 +192,7 @@ export class AcpClient {
           limits.cancel,
           limits.quietDiag ?? 120_000,
           limits.stall ?? 300_000,
+          limits.blockedNotice ?? 300_000,
         ),
       );
       let lastTick = Date.now();
@@ -158,6 +218,8 @@ export class AcpClient {
           );
         } else if (result.stall) {
           this.options.onStall?.(result.stall);
+        } else if (result.blockedTurn && !this.treeExited) {
+          this.options.onBlockedTurn?.(result.blockedTurn);
         }
       }, interval);
       this.watchTimer.unref?.();
@@ -165,12 +227,13 @@ export class AcpClient {
     logDiagnostic("acp.spawn", {
       pid: this.child.pid,
       skipPermissions: this.skipPermissions,
+      useWindowsJob: this.useWindowsJob,
     });
-    this.child.stderr.setEncoding("utf8");
-    this.child.stderr.on("data", (chunk: string) => {
+    this.stderrStream.setEncoding("utf8");
+    this.stderrStream.on("data", (chunk: string) => {
       this.stderr = (this.stderr + chunk).slice(-8192);
     });
-    const lines = createInterface({ input: this.child.stdout });
+    const lines = createInterface({ input: this.stdoutStream });
     lines.on("line", (line) => {
       if (!line.trim()) return;
       let value: unknown;
@@ -187,7 +250,7 @@ export class AcpClient {
         this.fail(new AntigravityError(String(error), "INVALID_FRAME"));
       }
     });
-    this.child.stdin.on("error", (error) => {
+    this.stdinStream.on("error", (error) => {
       if (!this.closing)
         this.fail(new AntigravityError(error.message, "TRANSPORT_ERROR"));
     });
@@ -203,9 +266,16 @@ export class AcpClient {
       this.child.once("close", (code, signal) => {
         lines.close();
         const detail = this.stderr.trim();
-        const message =
+        let message =
           detail ||
           "Antigravity ACP exited (" + (signal ?? code ?? "unknown") + ")";
+        if (this.useWindowsJob && code === JOB_START_FAILED) {
+          message =
+            "Failed to start official agy; check Paseo's executable path.";
+        } else if (this.useWindowsJob && code === JOB_SETUP_FAILED) {
+          message =
+            "Could not create a Windows Job Object; the CLI process tree cannot be managed.";
+        }
         const error = new AntigravityError(
           message,
           "PROCESS_EXITED",
@@ -233,10 +303,11 @@ export class AcpClient {
       "initialize",
       {
         protocolVersion: 1,
-        clientInfo: { name: "paseo", version: "0.14.0" },
+        clientInfo: { name: "paseo", version: "0.22.4" },
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          elicitation: { form: {} },
         },
       },
       this.options.startupTimeoutMs ?? 15000,
@@ -349,7 +420,11 @@ export class AcpClient {
     if (this.closing || this.failure) {
       return { ok: false, error: "Antigravity ACP connection is closed." };
     }
-    const started = this.wireSteer.begin(sessionId, prompt, timeoutMs);
+    const sanitizedPrompt = this.promptSanitizer.sanitizePromptBlocks(
+      sessionId,
+      prompt,
+    );
+    const started = this.wireSteer.begin(sessionId, sanitizedPrompt, timeoutMs);
     if (!started.ok) return started;
     const timer = setTimeout(() => {
       const failure = this.wireSteer.check(Date.now());
@@ -382,6 +457,9 @@ export class AcpClient {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
     if (this.watchTimer) clearInterval(this.watchTimer);
+    this.promptSanitizer.clear();
+    this.nativeCards.clear();
+    this.toolResults.clear();
     this.watch?.dispose();
     this.wireSteer.close("Antigravity ACP closed");
     this.rejectPending(
@@ -392,26 +470,30 @@ export class AcpClient {
   }
 
   private async finishClose(): Promise<void> {
-    this.child.stdin.end();
-    if (await this.exitsWithin(6000)) {
-      await stopProcessGroup(this.child.pid, 250);
-      return;
-    }
-    if (process.platform === "win32") {
-      await terminateProcess(this.child, "SIGTERM");
-      if (await this.exitsWithin(1200)) {
-        await terminateProcess(this.child, "SIGKILL");
+    this.stdinStream.end();
+    try {
+      if (await this.exitsWithin(6000)) {
+        await stopProcessGroup(this.child.pid, 250, () => this.treeExited);
         return;
       }
-      await terminateProcess(this.child, "SIGKILL");
-    } else {
-      await stopProcessGroup(this.child.pid, 1200);
-    }
-    if (!(await this.exitsWithin(1000))) {
-      throw new AntigravityError(
-        "Antigravity ACP did not close its streams",
-        "CLOSE_TIMEOUT",
-      );
+      if (process.platform === "win32" && !this.useWindowsJob) {
+        await terminateProcess(this.child, "SIGTERM");
+        if (await this.exitsWithin(1200)) {
+          await terminateProcess(this.child, "SIGKILL");
+          return;
+        }
+        await terminateProcess(this.child, "SIGKILL");
+      } else {
+        await stopProcessGroup(this.child.pid, 1200, () => this.treeExited);
+      }
+      if (!(await this.exitsWithin(1000))) {
+        throw new AntigravityError(
+          "Antigravity ACP did not close its streams",
+          "CLOSE_TIMEOUT",
+        );
+      }
+    } finally {
+      this.sentinel?.destroy();
     }
   }
 
@@ -444,30 +526,31 @@ export class AcpClient {
       return Promise.reject(
         new AntigravityError("Antigravity ACP closed", "CLOSED"),
       );
+    const outbound = this.promptSanitizer.sanitizeOutbound(frame);
     const observeWatch = options.observeWatch !== false;
     if (observeWatch) {
-      this.wireSteer.observeOutbound(frame);
+      this.wireSteer.observeOutbound(outbound);
       this.watch?.observe(
         "out",
-        frame as unknown as AcpStreamMessage,
+        outbound as unknown as AcpStreamMessage,
         Date.now(),
       );
     }
-    const seq = this.watch?.activity.writeStart(frame.method, Date.now());
+    const seq = this.watch?.activity.writeStart(outbound.method, Date.now());
     const params =
-      frame.params !== null &&
-      typeof frame.params === "object" &&
-      !Array.isArray(frame.params)
-        ? (frame.params as Record<string, unknown>)
+      outbound.params !== null &&
+      typeof outbound.params === "object" &&
+      !Array.isArray(outbound.params)
+        ? (outbound.params as Record<string, unknown>)
         : undefined;
     const cancelWritten =
       this.watch &&
-      frame.method === "session/cancel" &&
+      outbound.method === "session/cancel" &&
       typeof params?.sessionId === "string"
         ? this.watch.beginCancelWrite(params.sessionId)
         : undefined;
     return new Promise((resolve, reject) => {
-      this.child.stdin.write(JSON.stringify(frame) + "\n", (error) => {
+      this.stdinStream.write(JSON.stringify(outbound) + "\n", (error) => {
         if (seq !== undefined) {
           this.watch?.activity.writeEnd(seq, !error, Date.now());
         }
@@ -479,11 +562,18 @@ export class AcpClient {
   }
 
   private handleFrame(rawFrame: z.infer<typeof frameSchema>): void {
-    const mapped = this.options.mapIncomingFrame
-      ? (this.options.mapIncomingFrame(
+    const afterProxy = this.options.mapIncomingFrame
+      ? this.options.mapIncomingFrame(
           rawFrame as unknown as Record<string, unknown>,
-        ) as z.infer<typeof frameSchema>)
-      : rawFrame;
+        )
+      : (rawFrame as unknown as Record<string, unknown>);
+    const afterNative = this.nativeCards.map(
+      afterProxy as unknown as AcpStreamMessage,
+    );
+    this.promptSanitizer.observeInbound(afterNative);
+    const mapped = this.toolResults.map(afterNative) as unknown as z.infer<
+      typeof frameSchema
+    >;
     if (
       mapped.method === "session/request_permission" &&
       mapped.params !== null &&
@@ -629,6 +719,30 @@ export class AcpClient {
   ): Promise<void> {
     if (this.closing || this.failure) return;
     if (
+      (method === "session/elicitation" || method === "elicitation/create") &&
+      this.options.onElicitationRequest
+    ) {
+      const recordParams =
+        params !== null && typeof params === "object" && !Array.isArray(params)
+          ? (params as Record<string, unknown>)
+          : {};
+      let result: AcpElicitationResponse;
+      try {
+        result = await this.options.onElicitationRequest(recordParams);
+      } catch (error) {
+        logDiagnostic(
+          "acp.elicitation_request_failed",
+          { pid: this.child.pid, method, requestId: id },
+          error,
+        );
+        result = { action: "cancel" };
+      }
+      if (!this.closing && !this.failure) {
+        await this.write({ jsonrpc: "2.0", id, result });
+      }
+      return;
+    }
+    if (
       method !== "session/request_permission" ||
       !this.options.onPermissionRequest
     ) {
@@ -671,6 +785,9 @@ export class AcpClient {
     if (this.failure) return;
     this.failure = error;
     if (this.watchTimer) clearInterval(this.watchTimer);
+    this.promptSanitizer.clear();
+    this.nativeCards.clear();
+    this.toolResults.clear();
     this.watch?.dispose();
     this.wireSteer.close(error.message);
     if (!this.closing)

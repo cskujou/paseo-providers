@@ -3,6 +3,11 @@ import type {
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { BOARD_FAILURE, boardDetail, isBoardTool } from "./board-tools.js";
+import {
+  definitionIdentity,
+  publicDefinition,
+} from "./subagent-definitions.js";
 
 export interface AcpToolCallState {
   toolCallId: string;
@@ -311,6 +316,25 @@ export function buildToolDetail(
       output: state.rawOutput ?? (state.textContent ? state.textContent : null),
     };
   }
+  const identity = definitionIdentity(state.name, state.title, state.rawInput);
+  const rawToolName = state.name ?? state.title;
+  if (identity !== "mcp" && isBoardTool(rawToolName)) {
+    return boardDetail(
+      rawToolName,
+      state.rawInput,
+      state.rawOutput,
+      state.status === "failed",
+    );
+  }
+  if (identity === "definition") {
+    const pub = publicDefinition(state.rawInput);
+    return {
+      type: "plain_text",
+      icon: "bot",
+      label: pub.Name ?? "Define subagent",
+      ...(pub.Description ? { text: pub.Description } : {}),
+    };
+  }
   const input = asRecord(state.rawInput);
   const outputStr =
     typeof state.rawOutput === "string"
@@ -432,6 +456,44 @@ export function buildToolDetail(
     };
   }
 
+  if (lowerName === "send_message") {
+    const recipient = asString(input.Recipient);
+    const message = asString(input.Message);
+    return {
+      type: "plain_text",
+      icon: "bot",
+      label: recipient ? `To ${recipient}` : "Send message",
+      ...(message ? { text: message.slice(0, 4096) } : {}),
+    };
+  }
+
+  if (lowerName === "manage_subagents") {
+    const action = asString(input.Action);
+    const ids = Array.isArray(input.ConversationIds)
+      ? input.ConversationIds.slice(0, 32)
+          .map((id) => asString(id))
+          .filter((id): id is string => Boolean(id))
+      : [];
+    const count = ids.length ? ` (${ids.length})` : "";
+    const sections = [
+      [
+        action ? `Action: ${action}` : undefined,
+        ids.length ? `Conversation IDs: ${ids.join(", ")}` : undefined,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      outputStr,
+    ].filter(Boolean);
+    return {
+      type: "plain_text",
+      icon: "bot",
+      label: (action ?? "Manage subagents") + count,
+      ...(sections.length
+        ? { text: sections.join("\n\n").slice(0, 4096) }
+        : {}),
+    };
+  }
+
   if (lowerName === "invoke_subagent" || lowerName.includes("subagent")) {
     return {
       type: "sub_agent",
@@ -449,3 +511,5 @@ export function buildToolDetail(
     output: state.rawOutput ?? (state.textContent ? state.textContent : null),
   };
 }
+
+export { BOARD_FAILURE };

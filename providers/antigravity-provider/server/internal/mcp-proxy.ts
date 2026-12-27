@@ -11,11 +11,14 @@ import {
 import type { AddressInfo } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import {
+  buildCoercionRules,
+  coerceToolArguments,
   expose,
   isMetaTool,
   resolveCall,
   searchTools,
   TOOL_SEARCH,
+  type CoerceResult,
   type Exposure,
   type McpTool,
 } from "./mcp-tools.js";
@@ -35,23 +38,20 @@ const HOP_BY_HOP = [
   "transfer-encoding",
   "upgrade",
 ];
-// Besides per-hop headers, each side's own credentials never cross the proxy.
 const REQUEST_DROPPED = [
   ...HOP_BY_HOP,
   "host",
   "expect",
   "content-length",
-  // Without this the upstream may compress the tools/list body the proxy rewrites.
   "accept-encoding",
   "authorization",
 ];
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
 const record = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  isRecord(value) ? value : {};
 
-/** Headers that may cross the proxy: not per-hop, and not named by `Connection`. */
 function forwardable(
   headers: IncomingHttpHeaders,
   dropped: readonly string[],
@@ -70,11 +70,6 @@ function forwardable(
   return out;
 }
 
-/**
- * Paseo's own injected server, recognized by the daemon's own rule (HTTP, path `/mcp/agents`)
- * plus a loopback check. This is a shape match, not a provenance mark: the host does not tell
- * a plugin which server it injected. Any other server of that name passes through untouched.
- */
 export function paseoUpstream(name: string, server: unknown): URL | undefined {
   const config = record(server);
   if (
@@ -95,27 +90,34 @@ export function paseoUpstream(name: string, server: unknown): URL | undefined {
   }
 }
 
+export interface CoercionEvent {
+  tool: string;
+  route: "direct" | "meta";
+  count: number;
+  paths: string[];
+}
+
 export interface McpProxyOptions {
   upstream: URL;
-  /** The session's own upstream headers. Held in memory only, never logged. */
   headers?: Readonly<Record<string, string>>;
   directTools: readonly string[];
-  /** Tool names and counts only. */
   onExposure?: (exposure: Omit<Exposure, "tools">) => void;
-  /** Called once, when upstream tools first have to be hidden behind the meta-tools. */
   onShadowed?: (names: string[]) => void;
+  onCoerced?: (event: CoercionEvent) => void;
   listTimeoutMs?: number;
-  /** Aborting it stops a proxy that has not finished starting; `createMcpProxy` then rejects. */
   signal?: AbortSignal;
 }
 
 export interface McpProxy {
   readonly url: string;
   readonly headers: Record<string, string>;
+  readonly coerce: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => CoerceResult;
   close(): Promise<void>;
 }
 
-/** The upstream already has tools named like the meta-tools, so no proxy is started. */
 export class MetaToolCollision extends Error {
   constructor(readonly names: string[]) {
     super("A Paseo tool is already named like a meta-tool.");
@@ -127,7 +129,6 @@ interface ListTemplate {
   params: Record<string, unknown>;
 }
 
-/** Carries an upstream JSON-RPC error reply when there is one to relay. */
 class UpstreamError extends Error {
   constructor(readonly reply?: Record<string, unknown>) {
     super("Paseo MCP upstream request failed.");
@@ -141,7 +142,6 @@ function readBody(stream: IncomingMessage): Promise<Buffer> {
     let size = 0;
     stream.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      // Drain without keeping: the sender reads the refusal only once it has finished writing.
       if (size > MAX_BODY) chunks.length = 0;
       else chunks.push(chunk);
     });
@@ -153,10 +153,6 @@ function readBody(stream: IncomingMessage): Promise<Buffer> {
   });
 }
 
-/**
- * Reads the JSON-RPC reply with this id. An SSE reply is taken as soon as its event arrives;
- * the upstream may keep that stream open afterwards.
- */
 function readReply(
   incoming: IncomingMessage,
   id: string,
@@ -170,7 +166,7 @@ function readReply(
       const reply = record(JSON.parse(candidate));
       if (reply.id === id) return reply;
     } catch {
-      /* a malformed event is not the reply */
+      /* ignore malformed event */
     }
   };
   return new Promise((resolve, reject) => {
@@ -189,11 +185,7 @@ function readReply(
     let afterCr = false;
     const scan = (final: boolean) => {
       if (!sse) return final ? match(text) : undefined;
-      // Line by line: SSE lines end in CRLF, LF or a lone CR, in any mix, and an empty
-      // line ends the event.
       for (;;) {
-        // A CR ends its line at once, so an event that ends in one is not held back waiting
-        // for more; an LF that follows, even in a later chunk, is the rest of that line end.
         if (afterCr && text) {
           afterCr = false;
           if (text[0] === "\n") text = text.slice(1);
@@ -266,23 +258,10 @@ const rpcError = (
     error: { code, message },
   });
 
-/**
- * One loopback HTTP proxy per session. It rewrites the tools/list result and routes the two
- * meta-tools; every other message is streamed to the session's own upstream unchanged, which
- * applies the session's own tool policy exactly as it does without the proxy. It keeps no
- * tool cache: each meta-tool call re-reads the session's current upstream list, so a
- * `tool_call` can never reach a tool the session could not already call.
- *
- * Before it listens, it reads the upstream list once itself. If a tool there is already
- * named like a meta-tool it throws `MetaToolCollision` and the session stays unproxied.
- * Otherwise the two names are the meta-tools' for as long as the proxy lives: from before
- * agy is told its address, so no approval can ever be shown under another meaning.
- */
 export async function createMcpProxy(
   options: McpProxyOptions,
 ): Promise<McpProxy> {
   const inflight = new Set<ClientRequest>();
-  // Whoever starts a proxy can abandon it: nothing is left reading or listening.
   const abandon = () => {
     for (const upstream of inflight) upstream.destroy();
   };
@@ -290,7 +269,6 @@ export async function createMcpProxy(
   try {
     return await startMcpProxy(options, inflight);
   } finally {
-    // The signal only matters until the proxy has started or failed to.
     options.signal?.removeEventListener("abort", abandon);
   }
 }
@@ -305,21 +283,17 @@ async function startMcpProxy(
   const expected = Buffer.from(
     `Bearer ${randomBytes(32).toString("base64url")}`,
   );
-  // agy's own last tools/list request once it has made one, else the proxy's first read.
   let lastList: ListTemplate | undefined;
   let shadowReported = false;
   let sequence = 0;
-  // The signal only matters until the proxy has started; after that its owner closes it.
   let starting = true;
   const abandoned = () => starting && options.signal?.aborted === true;
-  /** Upstream tools that took a meta-tool name after the session started stay hidden. */
   const reportShadowed = (names: string[]) => {
     if (!names.length || shadowReported) return;
     shadowReported = true;
     options.onShadowed?.(names);
   };
 
-  /** Sends exactly once. Nothing here retries, so a side-effecting call cannot repeat. */
   const send = (
     res: ServerResponse | undefined,
     method: string,
@@ -340,11 +314,9 @@ async function startMcpProxy(
         path: upstreamPath,
         method,
         headers: out,
-        // No pooled sockets: sessions never share an upstream connection.
         agent: false,
       });
     } catch (error) {
-      // For example a header value Node refuses to send. Every caller handles the rejection.
       return { abort() {}, response: Promise.reject(error) };
     }
     const response = new Promise<IncomingMessage>((resolve, reject) => {
@@ -353,7 +325,6 @@ async function startMcpProxy(
     });
     inflight.add(upstream);
     upstream.once("close", () => inflight.delete(upstream));
-    // A cancelled or disconnected agy request reaches the upstream immediately.
     res?.once("close", () => upstream.destroy());
     upstream.end(body);
     return { abort: (error) => void upstream.destroy(error), response };
@@ -373,7 +344,6 @@ async function startMcpProxy(
           incoming.statusCode ?? 502,
           forwardable(incoming.headers, HOP_BY_HOP),
         );
-        // A subscription stream may send nothing for a long time after its headers.
         res.flushHeaders();
         incoming.once("error", () => res.destroy());
         incoming.pipe(res);
@@ -420,7 +390,6 @@ async function startMcpProxy(
     }
   };
 
-  /** Every page or nothing, within one deadline: a partial list would silently hide tools. */
   const listAll = async (
     res: ServerResponse | undefined,
     template: ListTemplate,
@@ -433,7 +402,6 @@ async function startMcpProxy(
     let cursor: string | undefined;
     for (let page = 0; page < MAX_PAGES; page++) {
       const remaining = deadline - Date.now();
-      // No page is requested once the deadline has passed or the start was abandoned.
       if (remaining <= 0 || abandoned()) break;
       const result = await listPage(res, template, cursor, remaining);
       if (!Array.isArray(result.tools)) throw new UpstreamError();
@@ -445,11 +413,18 @@ async function startMcpProxy(
       const next = result.nextCursor;
       if (next === undefined || next === null || next === "")
         return { tools, first };
-      // A cursor that is not a string, or that repeats, is a broken list, not its end.
       if (typeof next !== "string" || seen.has(next)) break;
       seen.add((cursor = next));
     }
     throw new UpstreamError();
+  };
+
+  const reportCoerced = (event: CoercionEvent) => {
+    try {
+      options.onCoerced?.(event);
+    } catch {
+      /* Diagnostics must never affect a call. */
+    }
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
@@ -462,7 +437,6 @@ async function startMcpProxy(
       res.writeHead(401).end();
       return;
     }
-    // Each upstream request made for this one adds a close listener.
     res.setMaxListeners(MAX_PAGES + 4);
     let body: Buffer;
     try {
@@ -485,7 +459,6 @@ async function startMcpProxy(
     } catch {
       return rpcError(res, 400, null, -32700, "Parse error.");
     }
-    // A batch could carry a tools/call past the checks below.
     if (
       message === null ||
       typeof message !== "object" ||
@@ -502,12 +475,10 @@ async function startMcpProxy(
     const params = record((message as Record<string, unknown>).params);
     if (method !== "tools/list" && method !== "tools/call")
       return pipe(res, "POST", req.headers, body, id);
-    // Neither is a notification; one without an id is not a request this proxy can answer for.
     if (id === undefined)
       return rpcError(res, 400, null, -32600, `${method} needs a request id.`);
 
     if (method === "tools/list") {
-      // The rewritten list is always a single page, so agy has no cursor to send back.
       if (params.cursor !== undefined)
         return rpcError(res, 200, id, -32602, "Unknown cursor.");
       lastList = { headers: req.headers, params };
@@ -526,7 +497,6 @@ async function startMcpProxy(
           result: { ...result, tools: exposed },
         });
       } catch (error) {
-        // agy asked for this list, so the upstream's own error is its answer.
         return error instanceof UpstreamError && error.reply
           ? json(res, 200, { ...error.reply, id })
           : rpcError(
@@ -539,9 +509,30 @@ async function startMcpProxy(
       }
     }
 
-    // Any other name, listed directly or not, is the upstream's to accept or refuse.
-    if (!isMetaTool(params.name))
-      return pipe(res, "POST", req.headers, body, id);
+    if (!isMetaTool(params.name)) {
+      if (typeof params.name !== "string" || !isRecord(params.arguments))
+        return pipe(res, "POST", req.headers, body, id);
+      const coerced = coerce(params.name, params.arguments);
+      if (!coerced.changed) return pipe(res, "POST", req.headers, body, id);
+      let rewritten: Buffer;
+      try {
+        rewritten = Buffer.from(
+          JSON.stringify({
+            ...message,
+            params: { ...params, arguments: coerced.arguments },
+          }),
+        );
+      } catch {
+        return pipe(res, "POST", req.headers, body, id);
+      }
+      pipe(res, "POST", req.headers, rewritten, id);
+      return reportCoerced({
+        tool: params.name,
+        route: "direct",
+        count: coerced.count,
+        paths: coerced.paths,
+      });
+    }
     const toolResult = (text: string, isError = false) =>
       json(res, 200, {
         jsonrpc: "2.0",
@@ -549,7 +540,6 @@ async function startMcpProxy(
         result: {
           content: [{ type: "text", text }],
           ...(isError ? { isError: true } : {}),
-          // Protocol revision 2026-07-28 requires it; older clients ignore it.
           ...(req.headers["mcp-method"] === undefined
             ? {}
             : { resultType: "complete" }),
@@ -557,7 +547,7 @@ async function startMcpProxy(
       });
     let tools: McpTool[];
     try {
-      const all = (await listAll(res, lastList ?? ownList!)).tools;
+      const all = (await listAll(res, lastList ?? ownList)).tools;
       tools = all.filter((tool) => !isMetaTool(tool.name));
       reportShadowed(
         all.filter((tool) => isMetaTool(tool.name)).map((tool) => tool.name),
@@ -581,32 +571,40 @@ async function startMcpProxy(
     }
     const target = resolveCall(tools, params.arguments);
     if ("error" in target) return toolResult(target.error, true);
-    return pipe(
+    const coerced = coerce(target.name, target.arguments);
+    pipe(
       res,
       "POST",
       req.headers,
       Buffer.from(
         JSON.stringify({
-          ...(message as object),
-          params: { ...params, ...target },
+          ...message,
+          params: {
+            ...params,
+            name: target.name,
+            arguments: coerced.arguments,
+          },
         }),
       ),
       id,
-      // The modern transport cross-checks this header against params.name.
       req.headers["mcp-name"] === undefined ? {} : { "mcp-name": target.name },
     );
+    if (coerced.changed)
+      reportCoerced({
+        tool: target.name,
+        route: "meta",
+        count: coerced.count,
+        paths: coerced.paths,
+      });
   };
 
-  // The proxy's own first read of the list, tried as the current protocol revision and
-  // then as the handshake-era request; Paseo's stateless endpoint answers either.
   const json2026 = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
   };
-  // It runs while the session waits to open, so both attempts share one shorter deadline.
   const preflightDeadline =
     Date.now() + Math.min(options.listTimeoutMs ?? 30_000, 5_000);
-  let ownList: ListTemplate | undefined;
+  let preflight: { template: ListTemplate; tools: McpTool[] } | undefined;
   for (const template of [
     {
       headers: {
@@ -618,7 +616,7 @@ async function startMcpProxy(
         _meta: {
           "io.modelcontextprotocol/protocolVersion": "2026-07-28",
           "io.modelcontextprotocol/clientInfo": {
-            name: "better-paseo-antigravity",
+            name: "antigravity-provider",
             version: "1",
           },
           "io.modelcontextprotocol/clientCapabilities": {},
@@ -639,10 +637,14 @@ async function startMcpProxy(
       .filter((tool) => isMetaTool(tool.name))
       .map((tool) => tool.name);
     if (taken.length) throw new MetaToolCollision(taken);
-    ownList = template;
+    preflight = { template, tools };
     break;
   }
-  if (!ownList) throw new UpstreamError();
+  if (!preflight) throw new UpstreamError();
+  const { template: ownList, tools } = preflight;
+  const coercionRules = buildCoercionRules(tools);
+  const coerce: McpProxy["coerce"] = (name, args) =>
+    coerceToolArguments(coercionRules, name, args);
 
   const server = createServer((req, res) => {
     handle(req, res).catch(() => {
@@ -650,7 +652,6 @@ async function startMcpProxy(
       else rpcError(res, 500, null, -32603, "Paseo MCP proxy error.");
     });
   });
-  // The owning transport closes the proxy; it must never keep the plugin process alive.
   server.unref();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -665,9 +666,9 @@ async function startMcpProxy(
   const proxy: McpProxy = {
     url: `http://${authority}${PATH}`,
     headers: { Authorization: expected.toString() },
+    coerce,
     close: () =>
       (closing ??= new Promise<void>((resolve) => {
-        // One request failing to clean up must not keep the listener open.
         for (const upstream of inflight) {
           try {
             upstream.destroy();

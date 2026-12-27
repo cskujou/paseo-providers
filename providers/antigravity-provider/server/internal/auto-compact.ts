@@ -4,11 +4,10 @@ import type {
   PluginLifecycleEvents,
   PluginServerContext,
 } from "@getpaseo/plugin/server";
+import { isOwnedProviderId } from "../../shared/provider-id.js";
 import { buildCompactCommand } from "../../shared/settings.js";
 import type { AutoCompactSettingsStore } from "./settings-store.js";
 import { extractAgySessionId } from "./title-sync.js";
-
-const PROVIDER_ID = "antigravity";
 
 type TurnEndedEvent = PluginLifecycleEvents["agent.turn_ended"];
 type TurnAfterHookServer = Pick<PluginServerContext, "on"> & {
@@ -67,7 +66,7 @@ export function createAutoCompactor(deps: AutoCompactDeps) {
   ): Promise<void> {
     if (disposed || !context?.paseo) return;
     const agentMeta = event.agent as PluginHookAgent & { background?: boolean };
-    if (agentMeta.provider !== PROVIDER_ID) return;
+    if (!isOwnedProviderId(agentMeta.provider)) return;
     const isBackground =
       agentMeta.background ?? agentMeta.parentAgentId !== null;
     if (isBackground || event.outcome.kind !== "completed") return;

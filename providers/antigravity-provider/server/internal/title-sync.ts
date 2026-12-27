@@ -7,10 +7,10 @@ import type {
   PluginHookContext,
   PluginServerContext,
 } from "@getpaseo/plugin/server";
+import { isOwnedProviderId } from "../../shared/provider-id.js";
 import { resolveAntigravityCliDir } from "./rewind.js";
 import type { TitleSyncSettingsStore } from "./settings-store.js";
 
-const PROVIDER_ID = "antigravity";
 const CLI_SUMMARIES_DB = path.join(
   resolveAntigravityCliDir(),
   "conversation_summaries.db",
@@ -309,7 +309,7 @@ export function createTitleSyncer(deps: TitleSyncDeps = {}) {
       if (!deps.settingsStore.get().enabled) return false;
     }
     const isBackground = agent.background ?? agent.parentAgentId !== null;
-    if (agent.provider !== PROVIDER_ID || isBackground) return false;
+    if (!isOwnedProviderId(agent.provider) || isBackground) return false;
     if (inFlight.has(agent.id) || settled.has(agent.id)) return false;
     inFlight.add(agent.id);
     try {

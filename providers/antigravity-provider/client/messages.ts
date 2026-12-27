@@ -51,7 +51,7 @@ export const messages = defineTranslations({
       mcpSectionTitle: "Paseo MCP lazy proxy",
       mcpEnableLabel: "Proxy the injected Paseo MCP tools",
       mcpEnableHint:
-        "Off by default. A workaround for agy acp loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded (antigravity-cli issue #1530). When on, only the tools named below stay listed directly; every other Paseo tool is reached through tool_search and tool_call. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.",
+        "Off by default. agy >= 1.5.26 already lazy-loads client MCP tools through native call_mcp_tool, so this proxy is usually unnecessary on those versions. It remains a workaround for older agy versions silently dropping large session-injected MCP tools (antigravity-cli issue #1530). When on, only the tools named below stay listed directly; every other Paseo tool is reached through tool_search and tool_call with schema-guided argument coercion. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.",
       mcpDirectLabel: "Directly listed tools",
       mcpDirectHint:
         "Tool names separated by commas or spaces, up to {{max}}. Names a session does not have are skipped, and names that do not fit the direct size budget are deferred. Tools contributed by other plugins are never assumed: add them here to list them directly.",
@@ -64,7 +64,7 @@ export const messages = defineTranslations({
       mcpEnabledToast: "Paseo MCP lazy proxy enabled for new sessions.",
       mcpDisabledToast: "Paseo MCP lazy proxy disabled for new sessions.",
       mcpFooterNote:
-        "Stored on the selected daemon host. Only the Paseo MCP server that Paseo itself injects is proxied; other MCP servers pass through unchanged. Every proxied call is still approved one at a time and shown with its real tool name and arguments, and a call through tool_call never offers a lasting approval. Reaching a deferred tool costs an extra tool_search round trip. Turn this off once the upstream issue is fixed.",
+        "Stored on the selected daemon host. Only the Paseo MCP server that Paseo itself injects is proxied; other MCP servers pass through unchanged. Every proxied call is still approved one at a time and shown with its real tool name and arguments, and a call through tool_call never offers a lasting approval. Reaching a deferred tool costs an extra tool_search round trip. Compatible with the native lazy loader in agy >= 1.5.26 through double-wrapper unwrapping, but still adds that extra round trip; usually leave it off on those versions.",
       mcpErrName:
         '"{{name}}" is not a valid tool name. Use letters, digits, underscores, dots and hyphens, up to 128 characters.',
       mcpErrCount: "At most {{max}} tools can be listed directly.",
@@ -94,6 +94,47 @@ export const messages = defineTranslations({
       titleSyncDisabledToast: "Session title sync disabled.",
       titleSyncFooterNote:
         "Reads ~/.gemini/antigravity-cli/conversation_summaries.db read-only and never overwrites user-renamed agent titles.",
+      localActivitySectionTitle: "Local activity monitor",
+      localActivityEnableLabel: "Watch local swarm and teamwork activity",
+      localActivityEnableHint:
+        "Off by default. Read-only monitoring of local Antigravity swarm state and teamwork subagent transcripts for sessions owned by this plugin to show the Swarm Board panel and composer status pill.",
+      localActivityEnabledToast: "Local activity monitoring enabled.",
+      localActivityDisabledToast: "Local activity monitoring disabled.",
+      localActivityFooterNote:
+        "Saved on the selected daemon host and applied live. Off stops collection. Re-enabling shows the current board and follows new activity without modifying Antigravity files.",
+      swarmPanelTitle: "Swarm Board",
+      swarmPillLabel: "Swarm",
+      swarmSubagentsPillLabel: "Agents",
+      swarmPillWorking: "{{active}}/{{total}}",
+      swarmPillIdle: "idle",
+      swarmDisabledTitle: "Local activity monitoring is disabled",
+      swarmDisabledHint:
+        'Enable "Watch local swarm and teamwork activity" in Plugin Settings to view swarm status and the shared board.',
+      swarmInactiveTitle: "No active swarm",
+      swarmInactiveHint:
+        "No active swarm or teamwork subagents were found for this session.",
+      swarmErrorTitle: "Failed to load swarm activity",
+      swarmLoading: "Loading swarm activity…",
+      swarmGoalSection: "Goal",
+      swarmThreadsSection: "Threads",
+      swarmMembersSection: "Members",
+      swarmSubagentsSection: "Teamwork subagents",
+      swarmBoardSection: "Message board",
+      swarmFilterAll: "All",
+      swarmNewestFirst: "Newest first",
+      swarmOldestFirst: "Oldest first",
+      swarmBoardTruncated:
+        "Showing the latest {{shown}} posts. Earlier posts may be omitted.",
+      swarmEmptyBoard: "No board messages yet.",
+      swarmOpenBoard: "Open Swarm Board",
+      swarmPhaseWorking: "Working",
+      swarmPhaseWaiting: "Waiting",
+      swarmPhaseStopped: "Stopped",
+      swarmPhaseKilled: "Killed",
+      swarmPhaseUnknown: "Unknown",
+      swarmSubagentRunning: "Running",
+      swarmSubagentIdle: "Idle",
+      swarmSubagentClosed: "Closed",
     },
     "zh-CN": {
       screenTitle: "设置",
@@ -143,7 +184,7 @@ export const messages = defineTranslations({
       mcpSectionTitle: "Paseo MCP 延迟代理",
       mcpEnableLabel: "代理注入的 Paseo MCP 工具",
       mcpEnableHint:
-        "默认关闭。用于缓解 agy acp 把会话注入的 MCP 工具全部即时加载、超出共享工具预算后静默丢弃体积最大工具的问题（antigravity-cli issue #1530）。开启后只有下方名单里的工具保持直接列出，其余 Paseo 工具通过 tool_search 和 tool_call 访问。这能显著降低工具被丢弃的风险，但无法保证完全避免，因为预算与技能、插件及其他 MCP 服务器共享。",
+        "默认关闭。agy >= 1.5.26 已默认通过原生 call_mcp_tool 延迟加载客户端 MCP 工具，使用这些版本通常无需开启本代理；旧版 agy 静默丢弃大型会话注入工具的问题仍可通过本代理缓解（antigravity-cli issue #1530）。开启后只有下方名单里的工具保持直接列出，其余 Paseo 工具通过 tool_search 和 tool_call 访问，并自动进行基于 Schema 的参数类型校正。这能显著降低工具被丢弃的风险，但无法保证完全避免，因为预算与技能、插件及其他 MCP 服务器共享。",
       mcpDirectLabel: "直接列出的工具",
       mcpDirectHint:
         "工具名用逗号或空格分隔，最多 {{max}} 个。会话里不存在的名字会被跳过，超出直出体积预算的会转为延迟访问。其他插件贡献的工具不会被默认列入，需要直接列出时请自行添加到这里。",
@@ -156,7 +197,7 @@ export const messages = defineTranslations({
       mcpEnabledToast: "已开启 Paseo MCP 延迟代理，对新会话生效。",
       mcpDisabledToast: "已关闭 Paseo MCP 延迟代理，对新会话生效。",
       mcpFooterNote:
-        "配置保存在当前守护进程主机。只代理 Paseo 自己注入的 Paseo MCP 服务器，其他 MCP 服务器原样透传。每次经代理的调用仍会逐次审批，并显示真实的工具名和参数；经 tool_call 的调用不提供长期授权选项。访问延迟工具会多一次 tool_search 往返。上游问题修复后请关闭此项。",
+        "配置保存在当前守护进程主机。只代理 Paseo 自己注入的 Paseo MCP 服务器，其他 MCP 服务器原样透传。每次经代理的调用仍会逐次审批，并显示真实的工具名和参数；经 tool_call 的调用不提供长期授权选项。访问延迟工具会多一次 tool_search 往返。已兼容 agy >= 1.5.26 原生延迟加载的双层解包，但仍会增加这一次往返；使用这些版本通常保持关闭即可。",
       mcpErrName:
         "“{{name}}”不是有效的工具名，只能使用字母、数字、下划线、点和连字符，最多 128 个字符。",
       mcpErrCount: "最多只能直接列出 {{max}} 个工具。",
@@ -185,6 +226,45 @@ export const messages = defineTranslations({
       titleSyncDisabledToast: "已关闭会话标题同步。",
       titleSyncFooterNote:
         "仅只读查询 ~/.gemini/antigravity-cli/conversation_summaries.db，不会覆盖已有的自定义标题。",
+      localActivitySectionTitle: "本地协作活动监控",
+      localActivityEnableLabel: "监控本地 Swarm 与子代理活动",
+      localActivityEnableHint:
+        "默认关闭。只读监控本插件会话对应的本地 Antigravity Swarm 状态与协作子代理日志，用于在 Paseo 中展示 Swarm 看板面板和输入框状态胶囊。",
+      localActivityEnabledToast: "已开启本地协作活动监控。",
+      localActivityDisabledToast: "已关闭本地协作活动监控。",
+      localActivityFooterNote:
+        "配置保存在当前守护进程主机并实时生效。关闭期间不采集；重新开启后只读展示当前看板并持续跟踪新活动。",
+      swarmPanelTitle: "Swarm 看板",
+      swarmPillLabel: "Swarm",
+      swarmSubagentsPillLabel: "子代理",
+      swarmPillWorking: "{{active}}/{{total}}",
+      swarmPillIdle: "空闲",
+      swarmDisabledTitle: "本地协作活动监控已关闭",
+      swarmDisabledHint:
+        "请在插件设置中开启“监控本地 Swarm 与子代理活动”以查看状态与看板。",
+      swarmInactiveTitle: "当前无活跃 Swarm",
+      swarmInactiveHint: "未检测到该会话的 Swarm 协作状态或子代理活动。",
+      swarmErrorTitle: "加载 Swarm 活动失败",
+      swarmLoading: "正在加载 Swarm 活动…",
+      swarmGoalSection: "目标",
+      swarmThreadsSection: "工作线",
+      swarmMembersSection: "成员",
+      swarmSubagentsSection: "协作子代理",
+      swarmBoardSection: "协作看板",
+      swarmFilterAll: "全部",
+      swarmNewestFirst: "最新优先",
+      swarmOldestFirst: "最早优先",
+      swarmBoardTruncated: "仅显示最近 {{shown}} 条，更早的消息可能已省略。",
+      swarmEmptyBoard: "暂无看板消息。",
+      swarmOpenBoard: "打开 Swarm 看板",
+      swarmPhaseWorking: "工作中",
+      swarmPhaseWaiting: "等待中",
+      swarmPhaseStopped: "已停止",
+      swarmPhaseKilled: "已结束",
+      swarmPhaseUnknown: "未知",
+      swarmSubagentRunning: "运行中",
+      swarmSubagentIdle: "空闲",
+      swarmSubagentClosed: "已关闭",
     },
   },
 });

@@ -90,6 +90,7 @@ try {
     "usage-quota",
     "stall-recovery",
     "mcp-lazy-proxy",
+    "local-activity",
     "auto-compact",
     "title-sync",
   ]) {
@@ -676,6 +677,7 @@ try {
           list: async () => ({
             entries: [
               { agent: { id: "agy-root-1", provider: "antigravity" } },
+              { agent: { id: "agy-work-1", provider: "antigravity-work" } },
               { agent: { id: "codex-root-1", provider: "codex" } },
             ],
             subscription: {
@@ -780,6 +782,12 @@ try {
     const agyChild = renderFor(
       "agy-child:12345678-1234-4123-8123-123456789abc",
     );
+    const agyWork = renderFor("agy-work-1");
+    if (!agyWork.expanded) {
+      throw new Error(
+        "Expected clone provider antigravity-work to default expanded",
+      );
+    }
 
     renderFor("agy-archived-1");
     await new Promise((resolve) => setTimeout(resolve, 20));

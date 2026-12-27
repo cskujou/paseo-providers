@@ -6,6 +6,7 @@ import { Icon, StreamedText } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { InlineThinkingData } from "../shared/inline-thinking.js";
+import { isOwnedProviderId } from "../shared/provider-id.js";
 
 type HostPaseo = PluginClientContext["paseo"];
 
@@ -20,7 +21,10 @@ export function isAntigravityAgent(
   agentId: string,
   provider: string | null,
 ): boolean {
-  return agentId.startsWith("agy-child:") || provider === "antigravity";
+  return (
+    agentId.startsWith("agy-child:") ||
+    (provider !== null && isOwnedProviderId(provider))
+  );
 }
 
 export function createAgentProviderDirectory(

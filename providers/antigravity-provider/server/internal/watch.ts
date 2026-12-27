@@ -1,12 +1,14 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity.js";
 import { BackgroundTasks } from "./background-tasks.js";
+import { BOARD_TOOLS } from "./board-tools.js";
 
 export interface Limits {
   startup: number;
   cancel: number;
   quietDiag?: number;
   stall?: number;
+  blockedNotice?: number;
 }
 export interface StallWatchConfig {
   enabled: boolean;
@@ -16,6 +18,7 @@ export const defaults: Limits = {
   startup: 90_000,
   cancel: 5_000,
   stall: 300_000,
+  blockedNotice: 300_000,
 };
 export type StopSource = "user" | "recovery";
 type Id = string | number;
@@ -34,6 +37,7 @@ interface Turn {
   wireCanceled: boolean;
   replaced: boolean;
   text: boolean;
+  textSequence: number;
   trailingText: boolean;
   resumed: boolean;
   bareCompact?: boolean;
@@ -64,6 +68,7 @@ interface Tool {
   name?: string;
   kind?: string;
   turn?: Turn;
+  textsAtStart?: number;
 }
 interface Session {
   prompts: Set<Id>;
@@ -77,7 +82,11 @@ interface Session {
   messages: Map<string, Turn | "retired">;
   background: BackgroundTasks;
 }
-export type WatchResult = { failure?: string; stall?: string };
+export type WatchResult = {
+  failure?: string;
+  stall?: string;
+  blockedTurn?: string;
+};
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -108,6 +117,7 @@ export class Watch {
   private recoveryDisabled = false;
   private quietSince?: number;
   private stallReported = false;
+  private blocked?: { compacting: boolean; reported: boolean };
   readonly activity: Activity;
   constructor(
     readonly limits: Limits = defaults,
@@ -372,6 +382,7 @@ export class Watch {
     // Preserve turn diagnostics until the SDK's late terminal events arrive.
     for (const token of this.stops.keys()) this.settleStop(token, "disposed");
     this.activity.clear();
+    this.blocked = undefined;
   }
   endTurn(
     turnId: string,
@@ -416,6 +427,7 @@ export class Watch {
       s.background.endTurn(turnId);
     this.turn = undefined;
     this.quietSince = undefined;
+    this.blocked = undefined;
     this.activity.end();
   }
   startTurn(turnId: string, now = Date.now()) {
@@ -426,6 +438,7 @@ export class Watch {
     this.recoveryDisabled = false;
     this.quietSince = undefined;
     this.stallReported = false;
+    this.blocked = { compacting: false, reported: false };
     this.turn = {
       turnId,
       startedAt: now,
@@ -436,6 +449,7 @@ export class Watch {
       wireCanceled: false,
       replaced: false,
       text: false,
+      textSequence: 0,
       trailingText: false,
       resumed: false,
       compacted: false,
@@ -606,14 +620,13 @@ export class Watch {
     // The shared reply/Stop paths above also settle JSON-RPC errors from older SDKs.
     if (
       (m.method === "session/request_permission" ||
+        m.method === "session/elicitation" ||
         m.method === "elicitation/create") &&
       sid &&
       id !== undefined
     ) {
       const s = this.session(sid);
       s.approvals.add(id);
-      // Permission requests can be the only frame carrying daemon/launcher input.
-      // Retain that safety evidence even if the SDK auto-approves immediately.
       const tool = record(p.toolCall);
       if (
         m.method === "session/request_permission" &&
@@ -624,9 +637,12 @@ export class Watch {
           typeof tool.name === "string"
             ? tool.name
             : typeof tool.title === "string" &&
-                ["run_command", "invoke_subagent", "schedule"].includes(
-                  tool.title,
-                )
+                [
+                  "run_command",
+                  "invoke_subagent",
+                  "schedule",
+                  ...BOARD_TOOLS,
+                ].includes(tool.title)
               ? tool.title
               : undefined;
         const kind = typeof tool.kind === "string" ? tool.kind : undefined;
@@ -634,6 +650,7 @@ export class Watch {
           tool.toolCallId,
           name,
           tool,
+          false,
           this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined,
           kind,
         );
@@ -652,7 +669,12 @@ export class Watch {
         ? u.name
         : (priorTool?.name ??
           (typeof u.title === "string" &&
-          ["run_command", "invoke_subagent", "schedule"].includes(u.title)
+          [
+            "run_command",
+            "invoke_subagent",
+            "schedule",
+            ...BOARD_TOOLS,
+          ].includes(u.title)
             ? u.title
             : undefined));
     const kind = typeof u.kind === "string" ? u.kind : priorTool?.kind;
@@ -668,19 +690,20 @@ export class Watch {
       if (messageKey) this.rememberMessage(s, messageKey, "retired");
       return;
     }
-    // Live late exit evidence still matters after a background launcher row retired,
-    // but retired non-background tool echoes must never manufacture a new guard.
-    // Replay is history, never evidence of a currently running daemon/job.
     if (
       typeof u.toolCallId === "string" &&
       (u.sessionUpdate === "tool_call" ||
         u.sessionUpdate === "tool_call_update") &&
       (!s.retiredTools.has(u.toolCallId) || s.background.has(u.toolCallId))
     ) {
+      const terminal = ["completed", "failed", "cancelled"].includes(
+        String(u.status),
+      );
       s.background.observe(
         u.toolCallId,
         name,
         u,
+        terminal,
         this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined,
         kind,
       );
@@ -702,8 +725,10 @@ export class Watch {
       content.type === "text" &&
       typeof content.text === "string" &&
       content.text.trim()
-    )
+    ) {
       turn.text = turn.trailingText = turn.resumed = true;
+      turn.textSequence++;
+    }
     if (
       turn &&
       messageOwned &&
@@ -713,12 +738,17 @@ export class Watch {
       content.text.trim()
     )
       turn.resumed = true;
-    if (
-      turn &&
-      u.sessionUpdate === "compaction_update" &&
-      u.status === "completed"
-    )
-      turn.compacted = true;
+    if (turn && u.sessionUpdate === "compaction_update") {
+      if (this.blocked) {
+        this.blocked.compacting = ![
+          "completed",
+          "failed",
+          "cancelled",
+          "canceled",
+        ].includes(String(u.status));
+      }
+      if (u.status === "completed") turn.compacted = true;
+    }
     if (
       turn &&
       (u.sessionUpdate === "compaction_update" ||
@@ -732,6 +762,7 @@ export class Watch {
         name,
         kind,
         turn: old ? old.turn : turn, // Carry-over tools retain their original owner.
+        textsAtStart: old ? old.textsAtStart : turn?.textSequence,
         status:
           typeof u.status === "string" ? u.status : (old?.status ?? "pending"),
         detached:
@@ -759,6 +790,56 @@ export class Watch {
       } else s.tools.set(u.toolCallId, tool);
     }
   }
+  private blockedTurn(now: number): string | undefined {
+    const t = this.turn,
+      state = this.blocked,
+      last = this.activity.lastActivityAt;
+    const limit = this.limits.blockedNotice ?? defaults.blockedNotice!;
+    if (
+      !t?.nativeSessionId ||
+      !state ||
+      state.reported ||
+      state.compacting ||
+      t.responseAt !== undefined ||
+      t.canceled ||
+      t.replaced ||
+      t.stopTokens.size ||
+      this.stops.size ||
+      !Number.isFinite(limit) ||
+      limit <= 0 ||
+      last === undefined ||
+      now - last < limit
+    )
+      return undefined;
+    const c = this.counts();
+    if (c.openPrompts !== 1 || c.approvals !== 0) return undefined;
+    const s = this.sessions.get(t.nativeSessionId);
+    if (!s || s.replay || s.cancelPrompts.size || s.cancelTools.size)
+      return undefined;
+    let openCommand = false;
+    for (const [id, tool] of s.tools) {
+      if (tool.detached || tool.turn !== t) continue;
+      if (
+        (tool.name === "run_command" || tool.kind === "execute") &&
+        tool.textsAtStart !== undefined &&
+        tool.textsAtStart < t.textSequence &&
+        !s.background.isPersistent(id)
+      ) {
+        openCommand = true;
+        break;
+      }
+    }
+    if (!openCommand) return undefined;
+    state.reported = true;
+    return t.turnId;
+  }
+
+  deferBlockedNotice(turnId: string): void {
+    if (this.turn?.turnId === turnId && this.blocked) {
+      this.blocked.reported = false;
+    }
+  }
+
   check(now: number): WatchResult {
     for (const call of this.calls.values()) {
       if (
@@ -810,7 +891,8 @@ export class Watch {
       this.stallReported = true;
       return { stall: this.turn!.turnId };
     }
-    return {};
+    const blockedTurn = this.blockedTurn(now);
+    return blockedTurn === undefined ? {} : { blockedTurn };
   }
 }
 

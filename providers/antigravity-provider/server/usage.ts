@@ -26,6 +26,7 @@ import {
   logDiagnostic,
 } from "./internal/diagnostics.js";
 import { stopProcessGroup } from "./internal/process-group.js";
+import { DEFAULT_PROVIDER_ID } from "./internal/provider-config.js";
 import type {
   UsageSettingsSnapshot,
   UsageSettingsStore,
@@ -34,6 +35,7 @@ import type {
 const usageInputSchema = z
   .object({
     home: z.string().min(1),
+    antigravityHome: z.string().min(1).optional(),
   })
   .strict();
 
@@ -302,10 +304,24 @@ else:
 `;
 
 function resolveHome(env?: Record<string, string | undefined>): string {
-  return env?.HOME || env?.USERPROFILE || os.homedir();
+  return env?.HOME?.trim() || env?.USERPROFILE?.trim() || os.homedir();
 }
 
-function cacheFilePath(home: string): string {
+function resolveAntigravityHome(
+  env?: Record<string, string | undefined>,
+): string | undefined {
+  const value = env?.ANTIGRAVITY_HOME?.trim();
+  return value ? path.resolve(value) : undefined;
+}
+
+function locatorKey(home: string, antigravityHome?: string): string {
+  return antigravityHome ? `${home}\0${antigravityHome}` : home;
+}
+
+function cacheFilePath(home: string, antigravityHome?: string): string {
+  if (antigravityHome) {
+    return path.join(antigravityHome, "paseo-usage-cache.json");
+  }
   return path.join(
     home,
     ".gemini",
@@ -314,7 +330,10 @@ function cacheFilePath(home: string): string {
   );
 }
 
-function hasAntigravityState(home: string): boolean {
+function hasAntigravityState(home: string, antigravityHome?: string): boolean {
+  if (antigravityHome) {
+    return existsSync(antigravityHome);
+  }
   return (
     existsSync(path.join(home, ".gemini", "antigravity-cli")) ||
     existsSync(path.join(home, ".gemini", "antigravity"))
@@ -534,10 +553,14 @@ export class AntigravityUsage {
     return this.settingsStore.get();
   }
 
-  remember(launch: ProviderLaunch): { home: string } {
+  remember(launch: ProviderLaunch): {
+    home: string;
+    antigravityHome?: string;
+  } {
     const home = resolveHome(launch.env);
-    this.launches.set(home, launch);
-    return { home };
+    const antigravityHome = resolveAntigravityHome(launch.env);
+    this.launches.set(locatorKey(home, antigravityHome), launch);
+    return antigravityHome ? { home, antigravityHome } : { home };
   }
 
   recordTier(
@@ -547,7 +570,9 @@ export class AntigravityUsage {
   ): void {
     if (!tierName || this.closed) return;
     const home = resolveHome(env);
-    const existing = this.memoryCache.get(home);
+    const antigravityHome = resolveAntigravityHome(env);
+    const key = locatorKey(home, antigravityHome);
+    const existing = this.memoryCache.get(key);
     const updated: CachedUsageSnapshot = {
       email: existing?.email,
       tierName,
@@ -555,8 +580,8 @@ export class AntigravityUsage {
       observedAtMs: existing?.observedAtMs ?? 0,
       windows: existing?.windows ?? [],
     };
-    this.memoryCache.set(home, updated);
-    void this.saveDiskCache(home, updated);
+    this.memoryCache.set(key, updated);
+    void this.saveDiskCache(home, updated, antigravityHome);
   }
 
   async close(): Promise<void> {
@@ -771,10 +796,12 @@ export class AntigravityUsage {
 
   private async loadDiskCache(
     home: string,
+    antigravityHome?: string,
   ): Promise<CachedUsageSnapshot | null> {
-    const mem = this.memoryCache.get(home);
+    const key = locatorKey(home, antigravityHome);
+    const mem = this.memoryCache.get(key);
     if (mem && mem.windows.length > 0) return mem;
-    const file = cacheFilePath(home);
+    const file = cacheFilePath(home, antigravityHome);
     if (!existsSync(file)) return mem ?? null;
     try {
       const raw = cachedUsageSchema.parse(
@@ -789,7 +816,7 @@ export class AntigravityUsage {
             typeof raw.observedAtMs === "number" ? raw.observedAtMs : 0,
           windows: raw.windows,
         };
-        this.memoryCache.set(home, merged);
+        this.memoryCache.set(key, merged);
         return merged;
       }
     } catch {
@@ -801,8 +828,9 @@ export class AntigravityUsage {
   private async saveDiskCache(
     home: string,
     snapshot: CachedUsageSnapshot,
+    antigravityHome?: string,
   ): Promise<void> {
-    const file = cacheFilePath(home);
+    const file = cacheFilePath(home, antigravityHome);
     try {
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, JSON.stringify(snapshot, null, 2), "utf8");
@@ -811,8 +839,11 @@ export class AntigravityUsage {
     }
   }
 
-  private resolveLaunchForHome(home: string): ProviderLaunch {
-    const remembered = this.launches.get(home);
+  private resolveLaunchForHome(
+    home: string,
+    antigravityHome?: string,
+  ): ProviderLaunch {
+    const remembered = this.launches.get(locatorKey(home, antigravityHome));
     if (remembered) return remembered;
     const candidates = [
       path.join(home, ".local", "bin", "agy"),
@@ -825,6 +856,7 @@ export class AntigravityUsage {
       if (typeof v === "string") baseEnv[k] = v;
     }
     baseEnv.HOME = home;
+    if (antigravityHome) baseEnv.ANTIGRAVITY_HOME = antigravityHome;
     return { command, args: [], env: baseEnv };
   }
 
@@ -878,15 +910,17 @@ export class AntigravityUsage {
 
   private async probeLiveUsage(
     home: string,
+    antigravityHome?: string,
   ): Promise<CachedUsageSnapshot | { unavailable: UsageReport }> {
     if (this.closed) throw new Error("Antigravity usage source is closed");
-    const inflight = this.inflightProbes.get(home);
+    const key = locatorKey(home, antigravityHome);
+    const inflight = this.inflightProbes.get(key);
     if (inflight) return inflight;
 
     const promise = (async (): Promise<
       CachedUsageSnapshot | { unavailable: UsageReport }
     > => {
-      const prior = await this.loadDiskCache(home);
+      const prior = await this.loadDiskCache(home, antigravityHome);
       const now = Date.now();
       if (
         prior &&
@@ -897,7 +931,7 @@ export class AntigravityUsage {
       }
 
       if (this.closed) throw new Error("Antigravity usage source is closed");
-      const launch = this.resolveLaunchForHome(home);
+      const launch = this.resolveLaunchForHome(home, antigravityHome);
       if (directoryArgs(launch.args).length > 0) {
         throw new AntigravityError(
           "Usage queries with custom ACP data directories are not supported; no default account was queried.",
@@ -1018,8 +1052,8 @@ export class AntigravityUsage {
           windows: jsonWindows,
         });
         if (this.closed) return snapshot;
-        this.memoryCache.set(home, snapshot);
-        await this.saveDiskCache(home, snapshot);
+        this.memoryCache.set(key, snapshot);
+        await this.saveDiskCache(home, snapshot, antigravityHome);
         return snapshot;
       }
 
@@ -1101,40 +1135,65 @@ export class AntigravityUsage {
       });
 
       if (this.closed) return snapshot;
-      this.memoryCache.set(home, snapshot);
+      this.memoryCache.set(key, snapshot);
       if (snapshot.windows.length > 0 || snapshot.email || snapshot.tierName) {
-        await this.saveDiskCache(home, snapshot);
+        await this.saveDiskCache(home, snapshot, antigravityHome);
       }
       return snapshot;
     })();
 
-    this.inflightProbes.set(home, promise);
+    this.inflightProbes.set(key, promise);
     try {
       return await promise;
     } finally {
-      this.inflightProbes.delete(home);
+      this.inflightProbes.delete(key);
     }
   }
 
-  registration(): UsageSourceRegistration {
-    return {
-      id: "antigravity",
+  registration(
+    owner: { id: string; label?: string } = {
+      id: DEFAULT_PROVIDER_ID,
       label: "Antigravity",
+    },
+  ): UsageSourceRegistration & {
+    provider?: string;
+    providers?: readonly string[];
+    locatorEnvKeys?: readonly string[];
+  } {
+    const id = owner.id;
+    const ownerLabel = owner.label ?? "Antigravity";
+    return {
+      id,
+      label: ownerLabel,
       icon: "icon.svg",
       input: usageInputSchema,
+      provider: id,
+      providers: [id],
+      locatorEnvKeys: ["ANTIGRAVITY_HOME"],
       discover: async (scope): Promise<UsageAccount[]> => {
         await this.ensureSettingsLoaded();
         const settingsSnapshot = this.currentSnapshotSync();
         if (!settingsSnapshot || !isAllowedSnapshot(settingsSnapshot)) {
           return [];
         }
-        const homes = new Set<string>();
+        const targets = new Map<
+          string,
+          { home: string; antigravityHome?: string; directories: string[] }
+        >();
+        const addTarget = (
+          home: string,
+          antigravityHome?: string,
+          directories: string[] = [],
+        ) => {
+          const key = locatorKey(home, antigravityHome);
+          if (!targets.has(key)) {
+            targets.set(key, { home, antigravityHome, directories });
+          }
+        };
         if (scope.kind === "global") {
-          for (const h of this.launches.keys()) homes.add(h);
-          const defaultHome = resolveHome();
-          if (hasAntigravityState(defaultHome)) homes.add(defaultHome);
-        } else {
-          if (scope.provider !== "antigravity") return [];
+          // Only the default provider probes during host-wide discovery; additional
+          // configured clone providers discover through their own session launches.
+          if (id !== DEFAULT_PROVIDER_ID) return [];
           const launchCandidate =
             "launch" in scope &&
             scope.launch &&
@@ -1142,34 +1201,94 @@ export class AntigravityUsage {
               ? (scope.launch as ProviderLaunch)
               : undefined;
           if (launchCandidate) {
-            const remembered = this.remember({
+            const remembered = this.remember(launchCandidate);
+            addTarget(
+              remembered.home,
+              remembered.antigravityHome,
+              directoryArgs(launchCandidate.args),
+            );
+          }
+          for (const [key, launch] of this.launches.entries()) {
+            const [home, antigravityHome] = key.split("\0");
+            addTarget(
+              home!,
+              antigravityHome || undefined,
+              directoryArgs(launch.args),
+            );
+          }
+          const defaultHome = resolveHome();
+          const defaultAgHome = resolveAntigravityHome(process.env);
+          if (hasAntigravityState(defaultHome, defaultAgHome)) {
+            addTarget(defaultHome, defaultAgHome);
+          }
+        } else {
+          if (scope.provider !== id) return [];
+          const launchCandidate =
+            "launch" in scope &&
+            scope.launch &&
+            typeof scope.launch === "object"
+              ? (scope.launch as ProviderLaunch)
+              : undefined;
+          if (launchCandidate) {
+            const mergedLaunch: ProviderLaunch = {
               ...launchCandidate,
               env: { ...launchCandidate.env, ...scope.env },
-            });
-            homes.add(remembered.home);
-          }
-          const sessionHome = resolveHome(scope.env);
-          if (
-            this.launches.has(sessionHome) ||
-            hasAntigravityState(sessionHome)
-          ) {
-            homes.add(sessionHome);
+            };
+            const remembered = this.remember(mergedLaunch);
+            addTarget(
+              remembered.home,
+              remembered.antigravityHome,
+              directoryArgs(mergedLaunch.args),
+            );
+          } else {
+            const sessionHome = resolveHome(scope.env);
+            const sessionAgHome = resolveAntigravityHome(scope.env);
+            const key = locatorKey(sessionHome, sessionAgHome);
+            if (
+              this.launches.has(key) ||
+              hasAntigravityState(sessionHome, sessionAgHome)
+            ) {
+              addTarget(sessionHome, sessionAgHome);
+            }
           }
         }
 
         const accounts: UsageAccount[] = [];
-        for (const home of homes) {
-          let cached = await this.loadDiskCache(home);
-          if (!cached?.email && cached?.windows.length === 0) {
-            const live = await this.probeLiveUsage(home).catch(() => cached);
+        for (const target of targets.values()) {
+          let cached = await this.loadDiskCache(
+            target.home,
+            target.antigravityHome,
+          );
+          if (
+            target.directories.length === 0 &&
+            !cached?.email &&
+            cached?.windows.length === 0
+          ) {
+            const live = await this.probeLiveUsage(
+              target.home,
+              target.antigravityHome,
+            ).catch(() => cached);
             if (live && "windows" in live) cached = live;
           }
-          const label = cached?.email || "Antigravity";
-          const key = hashAccountKey(`antigravity:${cached?.email ?? home}`);
+          const label = cached?.email || ownerLabel;
+          const identityParts = [
+            id,
+            cached?.email ?? target.antigravityHome ?? target.home,
+            ...(target.directories.length > 0 ? [target.directories] : []),
+          ];
+          const key = hashAccountKey(
+            id === DEFAULT_PROVIDER_ID &&
+              !target.antigravityHome &&
+              target.directories.length === 0
+              ? `antigravity:${cached?.email ?? target.home}`
+              : JSON.stringify(identityParts),
+          );
           accounts.push({
             key,
             label,
-            input: { home },
+            input: target.antigravityHome
+              ? { home: target.home, antigravityHome: target.antigravityHome }
+              : { home: target.home },
           });
         }
         return accounts;
@@ -1181,9 +1300,9 @@ export class AntigravityUsage {
           return blockedReport(startSnapshot);
         }
         const startGeneration = this.generation;
-        const { home } = usageInputSchema.parse(rawInput);
+        const { home, antigravityHome } = usageInputSchema.parse(rawInput);
         try {
-          const result = await this.probeLiveUsage(home);
+          const result = await this.probeLiveUsage(home, antigravityHome);
           const endSnapshot = this.currentSnapshotSync();
           if (
             this.closed ||

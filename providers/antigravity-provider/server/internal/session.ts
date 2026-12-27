@@ -33,6 +33,11 @@ import type {
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { AntigravityUsage } from "../usage.js";
+import {
+  AcpFormElicitation,
+  type AcpElicitationResponse,
+} from "./elicitation.js";
+import type { McpProxy } from "./mcp-proxy.js";
 import { ambiguousServer } from "./mcp-tools.js";
 import { MetaToolCalls } from "./meta-tool-calls.js";
 import { Watch, type Limits, type StallWatchConfig } from "./watch.js";
@@ -283,6 +288,12 @@ interface PendingPermission {
   resolve(outcome: AcpPermissionOutcome): void;
 }
 
+interface PendingElicitation {
+  elicitation: AcpFormElicitation;
+  toolCallId?: string;
+  resolve(response: AcpElicitationResponse): void;
+}
+
 export interface SessionOptions {
   id: string;
   config: ProviderSessionConfig;
@@ -295,7 +306,11 @@ export interface SessionOptions {
   limits?: Limits;
   stallConfig?(): StallWatchConfig;
   onStall?(turnId: string): void;
+  onBlockedTurn?(turnId: string): void;
   metaTools?: "proxy" | "upstream";
+  coerceToolArgs?: McpProxy["coerce"];
+  useWindowsJob?: boolean;
+  onConversationResolved?(nativeSessionId: string): void;
   onClose?(): Promise<void> | void;
 }
 
@@ -320,6 +335,8 @@ export class Session {
   private chunkSequence = 0;
   private commands: ProviderCommand[] = [];
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private readonly pendingElicitations = new Map<string, PendingElicitation>();
+  private readonly elicitationToolCallIds = new Set<string>();
   private replayMode: "none" | "replay" | "skip" = "none";
   private replayUserStepIndices: number[] = [];
   private replayUserTurnCount = 0;
@@ -349,6 +366,10 @@ export class Session {
 
   getWatch(): Watch | undefined {
     return this.watch;
+  }
+
+  getConversationId(): string | null {
+    return this.conversationId;
   }
 
   isUsable(): boolean {
@@ -475,6 +496,7 @@ export class Session {
       !this.hasDaemonTasks &&
       !this.subagents?.running &&
       this.pendingPermissions.size === 0 &&
+      this.pendingElicitations.size === 0 &&
       this.askQuestions.size === 0 &&
       this.planApproval === null
     );
@@ -937,7 +959,10 @@ export class Session {
     ) {
       this.cancelPendingPermissions();
     }
-    if (turn.awaitingPromptResponse && this.pendingPermissions.size > 0) {
+    if (
+      turn.awaitingPromptResponse &&
+      (this.pendingPermissions.size > 0 || this.pendingElicitations.size > 0)
+    ) {
       throw new AntigravityError(
         "Antigravity cannot steer while waiting for a permission response",
         "STEER_BLOCKED",
@@ -1470,7 +1495,12 @@ export class Session {
   }
 
   private isNonBlockingRunningTool(tool: AcpToolCallState): boolean {
-    if (this.askQuestions.has(tool.toolCallId)) return true;
+    if (
+      this.askQuestions.has(tool.toolCallId) ||
+      (tool.name === "ask_question" &&
+        this.elicitationToolCallIds.has(tool.toolCallId))
+    )
+      return true;
     const input =
       tool.rawInput &&
       typeof tool.rawInput === "object" &&
@@ -1594,7 +1624,8 @@ export class Session {
         !this.hasRunningTools() &&
         !this.hasDaemonTasks &&
         !this.subagents?.running &&
-        this.pendingPermissions.size === 0
+        this.pendingPermissions.size === 0 &&
+        this.pendingElicitations.size === 0
       ) {
         await this.restartClientForPermissions(client);
       }
@@ -1780,6 +1811,19 @@ export class Session {
           sessionId: this.options.id,
           error: providerError(error),
         });
+      });
+      return;
+    }
+    const pendingElicitation = this.pendingElicitations.get(permissionId);
+    if (pendingElicitation) {
+      this.pendingElicitations.delete(permissionId);
+      pendingElicitation.resolve(
+        pendingElicitation.elicitation.respond(response),
+      );
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
       });
       return;
     }
@@ -2046,7 +2090,7 @@ export class Session {
   ): Promise<AcpClient> {
     this.runtimeFailed = false;
     const watch = new Watch(this.options.limits, this.options.stallConfig);
-    const metaToolCalls = new MetaToolCalls();
+    const metaToolCalls = new MetaToolCalls(this.mcpServerNames());
     const metaToolsAmbiguous =
       this.options.metaTools === "upstream" ||
       ambiguousServer(this.mcpServerNames()) !== undefined;
@@ -2059,13 +2103,33 @@ export class Session {
       cwd: this.config.cwd,
       env: this.mergedEnv,
       skipPermissions: this.shouldSkipPermissions(),
+      useWindowsJob: this.options.useWindowsJob,
       watch,
       onStall: this.options.onStall,
-      mapIncomingFrame: (frame) =>
-        metaToolCalls.map(
+      onBlockedTurn: this.options.onBlockedTurn,
+      mapIncomingFrame: (frame) => {
+        const nativeSid =
+          frame.params !== null &&
+          typeof frame.params === "object" &&
+          !Array.isArray(frame.params) &&
+          typeof (frame.params as Record<string, unknown>).sessionId ===
+            "string"
+            ? ((frame.params as Record<string, unknown>).sessionId as string)
+            : undefined;
+        const coerce =
+          !metaToolsAmbiguous &&
+          this.options.metaTools === "proxy" &&
+          this.options.coerceToolArgs &&
+          nativeSid !== undefined &&
+          !watch.replaying(nativeSid)
+            ? this.options.coerceToolArgs
+            : undefined;
+        return metaToolCalls.map(
           frame as unknown as AcpStreamMessage,
           restoreMetaTool,
-        ) as unknown as Record<string, unknown>,
+          coerce,
+        ) as unknown as Record<string, unknown>;
+      },
       onSessionUpdate: (params) => {
         if (this.client === client) return this.handleSessionUpdate(params);
       },
@@ -2086,6 +2150,10 @@ export class Session {
         this.client === client
           ? this.handlePermissionRequest(params)
           : Promise.resolve({ outcome: { outcome: "cancelled" } }),
+      onElicitationRequest: (params) =>
+        this.client === client
+          ? this.handleElicitationRequest(params)
+          : Promise.resolve({ action: "cancel" }),
       onExit: (error) => {
         if (this.client === client) this.handleUnexpectedExit(error);
       },
@@ -2226,6 +2294,9 @@ export class Session {
 
       this.recordTierFromSessionResponse(sessionResponse);
       this.absorbConfigResponse(sessionResponse);
+      if (this.conversationId) {
+        this.options.onConversationResolved?.(this.conversationId);
+      }
       const selection = validateSelection(
         {
           ...requestedConfig,
@@ -2980,6 +3051,66 @@ export class Session {
     });
   }
 
+  private async handleElicitationRequest(
+    request: Record<string, unknown>,
+  ): Promise<AcpElicitationResponse> {
+    if (
+      this.closed ||
+      this.restarting ||
+      this.activeTurn?.canceled ||
+      !this.client
+    ) {
+      return { action: "cancel" };
+    }
+    const sessionId =
+      typeof request.sessionId === "string" ? request.sessionId : undefined;
+    if (sessionId && this.conversationId && sessionId !== this.conversationId) {
+      return { action: "cancel" };
+    }
+    const toolCallId =
+      typeof request.toolCallId === "string" && request.toolCallId.trim()
+        ? request.toolCallId.trim()
+        : undefined;
+    const knownTool = toolCallId ? this.toolCalls.get(toolCallId) : undefined;
+    const toolName = knownTool
+      ? resolveDisplayToolName(knownTool, this.mcpServerNames())
+      : undefined;
+    const elicitation = AcpFormElicitation.parse(request, { toolName });
+    if (!elicitation) {
+      return { action: "decline" };
+    }
+    if (toolCallId) {
+      this.elicitationToolCallIds.add(toolCallId);
+      const fallbackAsk = this.askQuestions.get(toolCallId);
+      if (fallbackAsk) {
+        this.askQuestions.delete(toolCallId);
+        this.removeSavedAskQuestion(toolCallId);
+        this.publishPersistence();
+        this.emit({
+          type: "session.permission_resolved",
+          sessionId: this.options.id,
+          permissionId: fallbackAsk.permissionId,
+        });
+      }
+    }
+    const permissionId = `elicitation:${toolCallId ?? "form"}:${randomUUID()}`;
+    return await new Promise<AcpElicitationResponse>((resolve) => {
+      this.pendingElicitations.set(permissionId, {
+        elicitation,
+        toolCallId,
+        resolve,
+      });
+      this.emit({
+        type: "session.permission",
+        sessionId: this.options.id,
+        request: {
+          id: permissionId,
+          ...elicitation.request,
+        },
+      });
+    });
+  }
+
   private handleUnexpectedExit(error: AntigravityError): void {
     if (this.closed || this.restarting) return;
     logDiagnostic(
@@ -3035,6 +3166,15 @@ export class Session {
       });
     }
     this.pendingPermissions.clear();
+    for (const [permissionId, pending] of this.pendingElicitations.entries()) {
+      pending.resolve({ action: "cancel" });
+      this.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
+      });
+    }
+    this.pendingElicitations.clear();
   }
 
   private finishRunningTools(status: "failed" | "canceled"): void {
@@ -3086,7 +3226,11 @@ export class Session {
   }
 
   private openAskQuestion(tool: AcpToolCallState): void {
-    if (this.askQuestions.has(tool.toolCallId)) return;
+    if (
+      this.askQuestions.has(tool.toolCallId) ||
+      this.elicitationToolCallIds.has(tool.toolCallId)
+    )
+      return;
     const questions = parseAskQuestions(tool.rawInput);
     if (!questions.length) return;
     this.openAskQuestionEntry(tool.toolCallId, questions, true);
@@ -3145,10 +3289,15 @@ export class Session {
   }
 
   private settlePendingAskQuestionTools(): void {
-    for (const toolCallId of this.askQuestions.keys()) {
+    const ids = new Set<string>([
+      ...this.askQuestions.keys(),
+      ...this.elicitationToolCallIds,
+    ]);
+    for (const toolCallId of ids) {
       const tool = this.toolCalls.get(toolCallId);
       if (
         !tool ||
+        tool.name !== "ask_question" ||
         (tool.status !== "pending" && tool.status !== "in_progress")
       ) {
         continue;
@@ -3434,6 +3583,7 @@ export class Session {
     this.messages.clear();
     for (const id of this.toolCalls.keys()) this.retiredToolCalls.add(id);
     this.toolCalls.clear();
+    this.elicitationToolCallIds.clear();
     this.linkedSubagentCalls.clear();
     this.fallbackChunkIds.clear();
   }

@@ -40,22 +40,36 @@ import {
   type RecoveryConfig,
   type RecoveryOptions,
 } from "./internal/recovery.js";
+import { DEFAULT_PROVIDER_ID } from "./internal/provider-config.js";
+import { normalizeSessionCwds } from "./internal/session-cwd.js";
+import type { SessionRegistry } from "./internal/session-registry.js";
 import type {
   McpProxySettingsStore,
   RecoverySettingsStore,
 } from "./internal/settings-store.js";
 import { Session } from "./internal/session.js";
+import { resolveAntigravityAppDataDir } from "./internal/subagent-transcript.js";
 import { readTranscriptSummary } from "./internal/transcript-history.js";
 import { defaults, type Limits, type Watch } from "./internal/watch.js";
+import {
+  prepareWindowsHelper,
+  WindowsHelperError,
+} from "./internal/windows-job.js";
 import type { AntigravityUsage } from "./usage.js";
 
 export interface AntigravityProviderOptions {
+  id?: string;
+  label?: string;
+  description?: string;
+  requiresConfiguration?: boolean;
   settingsStore?: RecoverySettingsStore;
   mcpProxyStore?: McpProxySettingsStore;
+  sessionRegistry?: SessionRegistry;
   limits?: Limits;
   recovery?: RecoveryOptions;
   stallMsFromSeconds?: (seconds: number) => number;
   createMcpProxy?: typeof createMcpProxy;
+  prepareHelper?: () => Promise<unknown>;
   closeTimeoutMs?: number;
 }
 
@@ -67,6 +81,7 @@ interface AntigravitySessionSummary extends ProviderSessionSummary {
 
 type ExtendedProviderRegistration = ProviderRegistration & {
   catalogRefresh?: "background" | "on_demand";
+  requiresConfiguration?: boolean;
   docsUrl?: string;
   installation?: {
     installUrl?: string;
@@ -198,11 +213,20 @@ export function createAntigravityProvider(
   usage?: AntigravityUsage,
   providerOptions: AntigravityProviderOptions = {},
 ): ProviderRegistration {
+  const id = providerOptions.id ?? DEFAULT_PROVIDER_ID;
+  const label = providerOptions.label ?? "Antigravity";
+  const prepareHelper =
+    providerOptions.prepareHelper ??
+    (process.platform === "win32" ? prepareWindowsHelper : undefined);
   const registration: ExtendedProviderRegistration = {
-    id: "antigravity",
-    label: "Antigravity",
+    id,
+    label,
     description:
-      "Google Antigravity agent powered by ACP (Modes, Thinking Levels, Interactive Permissions, Rewind & Quota)",
+      providerOptions.description ??
+      "Google Antigravity agent powered by ACP (Modes, Thinking Levels, Interactive Permissions, Rewind, Swarm & Quota)",
+    ...(providerOptions.requiresConfiguration === undefined
+      ? {}
+      : { requiresConfiguration: providerOptions.requiresConfiguration }),
     icon: "icon.svg",
     command: ["agy"],
     catalogRefresh: "on_demand",
@@ -219,7 +243,7 @@ export function createAntigravityProvider(
       },
     },
     async getCatalogCacheKey({ launch }) {
-      if (!launch) return `agy-acp-v2:${MODE_METADATA_FINGERPRINT}`;
+      if (!launch) return `${id}:agy-acp-v2:${MODE_METADATA_FINGERPRINT}`;
       usage?.remember(launch);
       const environment = Object.entries(launch.env).sort(([left], [right]) =>
         left.localeCompare(right),
@@ -227,6 +251,7 @@ export function createAntigravityProvider(
       return createHash("sha256")
         .update(
           JSON.stringify([
+            id,
             launch.command,
             launch.args,
             environment,
@@ -244,7 +269,7 @@ export function createAntigravityProvider(
         };
       }
       usage?.remember(launch);
-      return checkStatus(launch);
+      return checkStatus(launch, prepareHelper);
     },
     async connect(request) {
       if (!request.versions.includes(1)) {
@@ -265,17 +290,22 @@ export function createAntigravityProvider(
         capabilities,
       );
       return createConnection(
+        id,
         request.launch,
         negotiated,
         usage,
         providerOptions,
+        prepareHelper,
       );
     },
   };
   return registration;
 }
 
-async function checkStatus(launch: ProviderLaunch): Promise<ProviderStatus> {
+async function checkStatus(
+  launch: ProviderLaunch,
+  prepareHelper?: () => Promise<unknown>,
+): Promise<ProviderStatus> {
   const signIn = describeSignIn(launch.env);
   try {
     const version = await readAgyVersion(launch);
@@ -292,9 +322,17 @@ async function checkStatus(launch: ProviderLaunch): Promise<ProviderStatus> {
         diagnostic: `Antigravity CLI ${version} is older than ${MIN_AGY_VERSION_LABEL}. Update Antigravity CLI to ${MIN_AGY_VERSION_LABEL} or later (earlier versions restrict model access for ACP clients).\n${signIn}`,
       };
     }
+    if (prepareHelper) {
+      await prepareHelper();
+    }
     return { available: true, diagnostic: signIn };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message =
+      error instanceof WindowsHelperError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : String(error);
     return {
       available: false,
       diagnostic: `${formatDiagnostic(message)}\n${signIn}`,
@@ -341,7 +379,8 @@ async function listAcpSessions(
           15000,
         ),
       );
-      for (const session of page.sessions) {
+      const normalizedSessions = normalizeSessionCwds(page.sessions);
+      for (const session of normalizedSessions) {
         const summary = await readTranscriptSummary(
           session.sessionId,
           launch.env,
@@ -409,14 +448,26 @@ interface RequestState {
 }
 
 async function createConnection(
+  providerId: string,
   launch: ProviderLaunch,
   negotiated: readonly string[],
   usage?: AntigravityUsage,
   providerOptions: AntigravityProviderOptions = {},
+  prepareHelper?: () => Promise<unknown>,
 ): Promise<ProviderConnection> {
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, Session>();
   const proxies = new Set<McpProxy>();
+  const sessionRegistry = providerOptions.sessionRegistry;
+  sessionRegistry?.setDefaultAppDataDir(
+    providerId,
+    resolveAntigravityAppDataDir(launch),
+  );
+  let windowsJobReady = false;
+  if (prepareHelper) {
+    await prepareHelper();
+    windowsJobReady = process.platform === "win32";
+  }
   const releaseProxy = (proxy: McpProxy) => {
     proxies.delete(proxy);
     return proxy.close();
@@ -560,6 +611,7 @@ async function createConnection(
       event.type === "session.runtime_failed"
     ) {
       replacements.delete(event.sessionId);
+      sessionRegistry?.unregister(event.sessionId, providerId);
     }
     if (event.type === "session.turn") {
       const watch = sessions.get(event.sessionId)?.getWatch();
@@ -624,6 +676,11 @@ async function createConnection(
           "[antigravity:mcp-proxy]",
           JSON.stringify({ sessionId, ...exposure }),
         ),
+      onCoerced: (event) =>
+        console.log(
+          "[antigravity:mcp-proxy]",
+          JSON.stringify({ sessionId, ...event }),
+        ),
       onShadowed: (names) =>
         mcpProxyNotice(
           sessionId,
@@ -654,6 +711,7 @@ async function createConnection(
     input: ProviderInput,
     openExtra?: {
       metaTools?: "proxy" | "upstream";
+      coerceToolArgs?: McpProxy["coerce"];
       onClose?: () => Promise<void> | void;
     },
   ): Promise<void> {
@@ -689,6 +747,14 @@ async function createConnection(
           "SESSION_EXISTS",
         );
       }
+      const mergedLaunchEnv: Record<string, string> = {
+        ...launch.env,
+        ...input.config.env,
+      };
+      const sessionAppDataDir = resolveAntigravityAppDataDir({
+        args: launch.args,
+        env: mergedLaunchEnv,
+      });
       const session = new Session({
         id: input.sessionId,
         config: input.config,
@@ -704,7 +770,48 @@ async function createConnection(
           return { enabled: cfg.enabled, stallMs: cfg.stallMs };
         },
         onStall: (turnId) => recovery.stall(input.sessionId, turnId),
+        onBlockedTurn: (turnId) => {
+          const watch = sessions.get(input.sessionId)?.getWatch();
+          if (!watch || watch.turn?.turnId !== turnId) return;
+          const pendingControl =
+            (replacements.get(input.sessionId)?.size ?? 0) > 0 ||
+            [...requests.values()].some((r) => r.sessionId === input.sessionId);
+          if (pendingControl) {
+            watch.deferBlockedNotice(turnId);
+            return;
+          }
+          emit({
+            type: "session.notice",
+            sessionId: input.sessionId,
+            notice: {
+              id: "antigravity-blocked-turn",
+              severity: "warning",
+              title:
+                "Antigravity has been quiet while a command is still running — it may be waiting for input or a long command. Stop the turn if it looks stuck.",
+            },
+          });
+        },
         metaTools: openExtra?.metaTools,
+        coerceToolArgs: openExtra?.coerceToolArgs,
+        useWindowsJob: windowsJobReady,
+        onConversationResolved: (nativeSessionId) => {
+          if (!sessionRegistry) return;
+          if (sessionAppDataDir) {
+            sessionRegistry.register(input.sessionId, {
+              cwd: input.config.cwd,
+              providerId,
+              nativeSessionId,
+              appDataDir: sessionAppDataDir,
+            });
+          } else {
+            sessionRegistry.register(input.sessionId, {
+              cwd: input.config.cwd,
+              providerId,
+              observable: false,
+              nativeSessionId,
+            });
+          }
+        },
         onClose: openExtra?.onClose,
       });
       sessions.set(input.sessionId, session);
@@ -714,6 +821,7 @@ async function createConnection(
         if (sessions.get(input.sessionId) === session) {
           sessions.delete(input.sessionId);
         }
+        sessionRegistry?.unregister(input.sessionId, providerId);
         await session.close();
         throw error;
       }
@@ -926,6 +1034,7 @@ async function createConnection(
             let effectiveOpen = open;
             let openExtra: {
               metaTools?: "proxy" | "upstream";
+              coerceToolArgs?: McpProxy["coerce"];
               onClose?: () => Promise<void> | void;
             } = {};
             if (started.proxy) {
@@ -948,6 +1057,7 @@ async function createConnection(
               } as SessionOpenInput;
               openExtra = {
                 metaTools: "proxy",
+                coerceToolArgs: started.proxy.coerce,
                 onClose: () => releaseProxy(started.proxy!),
               };
             } else if (started.upstreamOwnsNames) {
@@ -1002,6 +1112,9 @@ async function createConnection(
         recovery.close();
         for (const { controller } of starting) controller.abort();
         const stopped = Promise.all([...starting].map(({ done }) => done));
+        for (const [sessionId] of sessions) {
+          sessionRegistry?.unregister(sessionId, providerId);
+        }
         const openSessions = [...sessions.values()];
         sessions.clear();
         const results = await Promise.allSettled(
