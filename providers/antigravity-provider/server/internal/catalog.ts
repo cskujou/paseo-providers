@@ -54,13 +54,47 @@ export const THINKING_OPTIONS: ProviderThinkingOption[] = [
   { id: "medium", label: "Medium" },
   { id: "high", label: "High" },
 ];
+export const THINKING_OPTIONS_XHIGH: ProviderThinkingOption[] = [
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "XHigh" },
+  { id: "medium", label: "Medium" },
+  { id: "low", label: "Low" },
+];
 export const DEFAULT_MODELS: ProviderModel[] = [
+  {
+    id: "gemini-4-neon",
+    label: "Gemini Neon",
+    thinkingOptions: THINKING_OPTIONS_XHIGH,
+    defaultThinkingOptionId: "high",
+  },
   {
     id: "gemini-4-carbon",
     label: "Gemini 4 Carbon",
     isDefault: true,
     thinkingOptions: THINKING_OPTIONS,
     defaultThinkingOptionId: "medium",
+  },
+  {
+    id: "gemini-helium",
+    label: "Gemini Helium",
+    thinkingOptions: THINKING_OPTIONS_XHIGH,
+    defaultThinkingOptionId: "high",
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini Hydrogen",
+    thinkingOptions: THINKING_OPTIONS_XHIGH,
+    defaultThinkingOptionId: "high",
+  },
+  {
+    id: "gemini-pro-orchestrator-neon",
+    label: "Orchestrator (Neon)",
+    thinkingOptions: [],
+  },
+  {
+    id: "gemini-pro-orchestrator",
+    label: "Orchestrator (Carbon)",
+    thinkingOptions: [],
   },
   {
     id: "gemini-4-argon",

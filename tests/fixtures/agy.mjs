@@ -11,7 +11,8 @@ import path from "node:path";
 
 if (process.argv.includes("models")) {
   process.stdout.write(
-    "gemini-4-carbon-medium    Gemini 4 Carbon (Medium)\ngemini-4-carbon-high      Gemini 4 Carbon (High)\nclaude-opus-5-5-high      Claude Opus 5.5 (High)\n",
+    process.env.FIXTURE_MODELS_STDOUT ??
+      "gemini-4-carbon-medium    Gemini 4 Carbon (Medium)\ngemini-4-carbon-high      Gemini 4 Carbon (High)\nclaude-opus-5-5-high      Claude Opus 5.5 (High)\n",
   );
   process.exit(0);
 }
@@ -32,6 +33,16 @@ let activePrompt;
 let permissionPrompt;
 const sessionId = "fixture";
 function options() {
+  const extraModels = (process.env.FIXTURE_EXTRA_MODELS ?? "")
+    .split(",")
+    .filter(Boolean)
+    .map((value) => ({ value, name: value }));
+  const thinkingLevels = ["low", "medium", "high"];
+  for (const extra of (process.env.FIXTURE_EXTRA_THINKING ?? "")
+    .split(",")
+    .filter(Boolean)) {
+    if (!thinkingLevels.includes(extra)) thinkingLevels.push(extra);
+  }
   return [
     {
       id: "model",
@@ -42,6 +53,7 @@ function options() {
       options: [
         { value: "gemini-4-carbon", name: "Gemini" },
         { value: "claude-opus-5-5", name: "Claude" },
+        ...extraModels,
       ],
     },
     {
@@ -50,7 +62,7 @@ function options() {
       category: "thought_level",
       type: "select",
       currentValue: thought,
-      options: ["low", "medium", "high"].map((value) => ({
+      options: thinkingLevels.map((value) => ({
         value,
         name: value,
       })),

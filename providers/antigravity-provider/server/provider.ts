@@ -27,6 +27,7 @@ import {
   MODE_METADATA_FINGERPRINT,
   catalogFromModelOutput,
   fallbackCatalog,
+  validateSelection,
 } from "./internal/catalog.js";
 import {
   createMcpProxy,
@@ -47,7 +48,7 @@ import type {
   McpProxySettingsStore,
   RecoverySettingsStore,
 } from "./internal/settings-store.js";
-import { Session } from "./internal/session.js";
+import { Session, parsePersistenceConversationId } from "./internal/session.js";
 import { resolveAntigravityAppDataDir } from "./internal/subagent-transcript.js";
 import { readTranscriptSummary } from "./internal/transcript-history.js";
 import { defaults, type Limits, type Watch } from "./internal/watch.js";
@@ -243,8 +244,9 @@ export function createAntigravityProvider(
       },
     },
     async getCatalogCacheKey({ launch }) {
-      if (!launch) return `${id}:agy-acp-v2:${MODE_METADATA_FINGERPRINT}`;
+      if (!launch) return `${id}:agy-acp-v4:${MODE_METADATA_FINGERPRINT}`;
       usage?.remember(launch);
+      const binarySignature = await statSignature(launch.command);
       const environment = Object.entries(launch.env).sort(([left], [right]) =>
         left.localeCompare(right),
       );
@@ -253,9 +255,10 @@ export function createAntigravityProvider(
           JSON.stringify([
             id,
             launch.command,
+            binarySignature,
             launch.args,
             environment,
-            "acp-v3",
+            "acp-v4",
             MODE_METADATA_FINGERPRINT,
           ]),
         )
@@ -496,8 +499,31 @@ async function createConnection(
   const stops = new Map<string, { watch: Watch; token: number }>();
   const replacements = new Map<string, Set<string>>();
   let currentCatalog: ProviderCatalog = fallbackCatalog();
+  let catalogLoaded = false;
+  let catalogInFlight: Promise<ProviderCatalog> | null = null;
   let closed = false;
   let connectionClosing: Promise<void> | undefined;
+
+  async function refreshCatalog(cwd?: string): Promise<ProviderCatalog> {
+    if (catalogInFlight) return catalogInFlight;
+    const run = execCommand(launch.command, [...launch.args, "models"], {
+      env: launch.env,
+      cwd,
+      timeout: 15000,
+    }).then(({ stdout }) => {
+      currentCatalog = catalogFromModelOutput(stdout);
+      catalogLoaded = true;
+      return currentCatalog;
+    });
+    catalogInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (catalogInFlight === run) {
+        catalogInFlight = null;
+      }
+    }
+  }
 
   const usageFallback = usage ?? { recordTier() {} };
   const stallMsFromSeconds =
@@ -716,16 +742,11 @@ async function createConnection(
     },
   ): Promise<void> {
     if (input.type === "catalog") {
-      const { stdout } = await execCommand(
-        launch.command,
-        [...launch.args, "models"],
-        { env: launch.env, cwd: input.cwd, timeout: 15000 },
-      );
-      currentCatalog = catalogFromModelOutput(stdout);
+      const catalog = await refreshCatalog(input.cwd);
       emit({
         type: "catalog",
         requestId: input.requestId,
-        catalog: currentCatalog,
+        catalog,
       });
       return;
     }
@@ -746,6 +767,40 @@ async function createConnection(
           "Antigravity session is already open",
           "SESSION_EXISTS",
         );
+      }
+      if (!catalogLoaded) {
+        let shouldRefresh = false;
+        try {
+          const saved = parsePersistenceConversationId(input.persistence);
+          validateSelection(
+            {
+              model:
+                input.config.model ??
+                saved.model ??
+                (saved.conversationId
+                  ? undefined
+                  : currentCatalog.defaultModel),
+              mode:
+                input.config.mode ??
+                saved.mode ??
+                (saved.conversationId ? undefined : "auto"),
+              thinkingOption:
+                input.config.thinkingOption ?? saved.thinkingOption,
+            },
+            currentCatalog,
+          );
+        } catch (err) {
+          if (!(err instanceof AntigravityError)) {
+            shouldRefresh = true;
+          }
+        }
+        if (shouldRefresh) {
+          try {
+            await refreshCatalog(input.config.cwd);
+          } catch {
+            // Fall through so Session surfaces the deterministic validation error.
+          }
+        }
       }
       const mergedLaunchEnv: Record<string, string> = {
         ...launch.env,

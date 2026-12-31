@@ -3299,4 +3299,60 @@ describe("Antigravity provider public contract", () => {
       "assistant_message:Final complete answer",
     ]);
   });
+
+  it("opens Neon, Helium, and Hydrogen xhigh sessions on cold start without a prior catalog request", async () => {
+    const h = await harness({
+      FIXTURE_EXTRA_MODELS: "gemini-4-neon,gemini-helium,gemini-4-hydrogen",
+      FIXTURE_EXTRA_THINKING: "xhigh",
+    });
+    for (const [index, modelId] of [
+      "gemini-4-neon",
+      "gemini-helium",
+      "gemini-4-hydrogen",
+    ].entries()) {
+      const sid = `s-${index}`;
+      const rid = `open-${index}`;
+      await h.connection.send({
+        type: "session.open",
+        requestId: rid,
+        sessionId: sid,
+        history: "skip",
+        config: {
+          cwd: h.cwd,
+          env: {},
+          persist: true,
+          mcpServers: {},
+          settings: {},
+          model: modelId,
+          thinkingOption: "xhigh",
+        },
+      });
+      await h.wait("session.ready", (e) => e.requestId === rid);
+    }
+  });
+
+  it("lazy-loads CLI models on cold session.open when a new model is not in DEFAULT_MODELS", async () => {
+    const h = await harness({
+      FIXTURE_MODELS_STDOUT:
+        "gemini-5-xenon-high\tGemini Xenon (High)\ngemini-5-xenon-xhigh\tGemini Xenon (XHigh)\n",
+      FIXTURE_EXTRA_MODELS: "gemini-5-xenon",
+      FIXTURE_EXTRA_THINKING: "xhigh",
+    });
+    await h.open({
+      config: {
+        cwd: h.cwd,
+        env: {},
+        persist: true,
+        mcpServers: {},
+        settings: {},
+        model: "gemini-5-xenon",
+        thinkingOption: "xhigh",
+      },
+    });
+    const configEvent = h.events
+      .filter((e) => e.type === "session.config")
+      .at(-1);
+    expect(configEvent?.config.model).toBe("gemini-5-xenon");
+    expect(configEvent?.config.thinkingOption).toBe("xhigh");
+  });
 });
